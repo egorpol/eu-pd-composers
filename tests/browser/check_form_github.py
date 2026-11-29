@@ -12,8 +12,10 @@ sys.path.insert(0, str(REPO / "scripts"))
 import gold_set as gs  # noqa: E402
 
 KIT = Path(tempfile.mkdtemp(prefix="formcheck-kit-"))
+KIT_ALL = Path(tempfile.mkdtemp(prefix="formcheck-kit-all-"))
 with contextlib.redirect_stdout(io.StringIO()):
     gs.run_kit(argparse.Namespace(dump="r020", gold_dir=None, out_dir=str(KIT), packages="1", annotator="S01"))
+    gs.run_kit(argparse.Namespace(dump="r020", gold_dir=None, out_dir=str(KIT_ALL), packages="1,2,3,4,5", annotator="S01"))
 
 PLANT = "--plant" in sys.argv
 GH = {"repo": "someone/eu-pd-gold-S09", "branch": "main", "dir": "data/gold/r020", "annotator": "S01",
@@ -23,6 +25,7 @@ KEY = "github_pat_TEST_0123abc"
 MOCK = r"""<script>
 (() => {
   const cfg = window.__MOCK = __CFG__;
+  if (cfg.seedLs) for (const [k, v] of Object.entries(cfg.seedLs)) localStorage.setItem(k, JSON.stringify(v));
   const log = [];
   let putN = 0;
   const getN = {};
@@ -60,15 +63,21 @@ MOCK = r"""<script>
   }
   // The page goes hidden (tab closed or switched) before the edit's 450 ms flush.
   if (cfg.hideAt) setTimeout(() => {
-    Object.defineProperty(document, "visibilityState", { get: () => "hidden" });
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
     document.dispatchEvent(new Event("visibilitychange"));
   }, cfg.hideAt);
+  // The tab is refocused (triggers reload + sync check).
+  if (cfg.refocusAt) setTimeout(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, cfg.refocusAt);
   setTimeout(() => {
     const pre = document.createElement("pre"); pre.id = "mocklog";
     pre.textContent = JSON.stringify({
       log, conn: document.getElementById("conn").textContent,
       banner: document.getElementById("banner").hidden ? "" : document.getElementById("bannerText").textContent,
       href: location.href, ls: Object.keys(localStorage), noclick: !!window.__noclick,
+      answers: JSON.parse(localStorage.getItem("goldset.r020.S01.answers") || "{}"),
       dirty: Object.keys(localStorage).filter(k => k.startsWith("goldset.dirty.")).map(k => k.split(".").pop()).sort(),
       notes: document.getElementById("t-notes")?.value ?? null,
       pressed: [...document.querySelectorAll('[aria-pressed="true"]')].map(b => b.id),
@@ -81,8 +90,8 @@ MOCK = r"""<script>
 """
 
 
-def kit_data() -> dict:
-    html = (KIT / "gold_form.html").read_text(encoding="utf-8")
+def kit_data(kit_dir: Path = KIT) -> dict:
+    html = (kit_dir / "gold_form.html").read_text(encoding="utf-8")
     start = html.index('<script id="gold-data" type="application/json">')
     block = html[start:html.index("</script>", start)]
     return json.loads(block[block.index(">") + 1:])
@@ -92,16 +101,20 @@ def b64(text: str) -> str:
     return base64.b64encode(text.encode("utf-8")).decode()
 
 
-def page(cfg: dict) -> str:
+def page(cfg: dict, *, drop_remote: bool = False, kit_dir: Path = KIT) -> str:
     template = gs.FORM_TEMPLATE.read_text(encoding="utf-8")
+    if drop_remote:
+        call = "tsvFor(src, coll, rows[coll], remote[file])"
+        assert template.count(call) == 1
+        template = template.replace(call, "tsvFor(src, coll, rows[coll])")
     marker = '<script id="gold-data"'
     assert template.count(marker) == 1
     template = template.replace(marker, MOCK.replace("__CFG__", json.dumps(cfg)) + marker)
-    return gs.LOCAL_PAGE.format(page=gs.render_form({**kit_data(), "github": GH}, template))
+    return gs.LOCAL_PAGE.format(page=gs.render_form({**kit_data(kit_dir), "github": GH}, template))
 
 
-def write_page(name: str, cfg: dict, root: Path) -> None:
-    (root / f"{name}.html").write_text(page(cfg), encoding="utf-8")
+def write_page(name: str, cfg: dict, root: Path, *, drop_remote: bool = False, kit_dir: Path = KIT) -> None:
+    (root / f"{name}.html").write_text(page(cfg, drop_remote=drop_remote, kit_dir=kit_dir), encoding="utf-8")
 
 
 def run_all(urls: dict[str, str], work: Path) -> dict:
@@ -156,6 +169,37 @@ def main() -> None:
     buf = io.StringIO(); frame.to_csv(buf, sep="\t", index=False)
     assert '"says ""maybe"" here"' in buf.getvalue()
     quoted = {**blank, "composers_sheet.tsv": b64(buf.getvalue())}
+    # Multi-package remote (packages 1-5) while this tab only holds package 1: extra rows carry answers and quotes.
+    c_all = pd.read_csv(KIT_ALL / "data/gold/r020/composers_sheet.tsv", sep="\t", dtype=str, keep_default_na=False)
+    w_all = pd.read_csv(KIT_ALL / "data/gold/r020/works_sheet.tsv", sep="\t", dtype=str, keep_default_na=False)
+    pkg1_n = len(frame)
+    assert len(c_all) > pkg1_n and len(w_all) > 30
+    item_extra = c_all.loc[pkg1_n, "item"]
+    c_all.loc[pkg1_n, ["wikidata_same_person", "notes"]] = ["no", 'says "keep me" here']
+    c_all.loc[len(c_all) - 1, ["styles", "primary_period", "style_source"]] = ["romantic", "romantic", "Grove"]
+    w_all.loc[30, ["force_family", "notes"]] = ["choral", 'keep "work" note']
+    cbuf, wbuf = io.StringIO(), io.StringIO()
+    c_all.to_csv(cbuf, sep="\t", index=False)
+    w_all.to_csv(wbuf, sep="\t", index=False)
+    multi_sheets = {"composers_sheet.tsv": cbuf.getvalue(), "works_sheet.tsv": wbuf.getvalue()}
+    multi = {f: b64(t) for f, t in multi_sheets.items()}
+    # Same 5-package remote, plus an answer on row 2 (for oldtab_drafts).
+    c_all2 = c_all.copy()
+    c_all2.loc[1, ["wikidata_same_person", "notes"]] = ["no", "given elsewhere"]
+    c2buf = io.StringIO(); c_all2.to_csv(c2buf, sep="\t", index=False)
+    multi_answered2 = {**multi, "composers_sheet.tsv": b64(c2buf.getvalue())}
+    # 5-package remote with CRLF, trailing blank line, out-of-band gnd_id fix and trailing space in row 1 notes.
+    c_quirk = c_all.copy()
+    c_quirk.loc[0, ["gnd_id", "notes"]] = ["11850553X", "trailing "]
+    cqbuf = io.StringIO(); c_quirk.to_csv(cqbuf, sep="\t", index=False)
+    multi_quirks = {
+        "composers_sheet.tsv": b64((cqbuf.getvalue() + "\n").replace("\n", "\r\n")),
+        "works_sheet.tsv": b64((wbuf.getvalue() + "\n").replace("\n", "\r\n")),
+    }
+    # Schema mismatch: remote composers sheet carries an extra column this tab does not know.
+    extra_col_lines = [line + ("\textra_col" if i == 0 else "\tx") if line else ""
+                       for i, line in enumerate(sheets["composers_sheet.tsv"].split("\n"))]
+    extra_col = {**blank, "composers_sheet.tsv": b64("\n".join(extra_col_lines))}
     scenarios = {
         "quotes": ({"sheets": quoted}, "#key=" + KEY),
         "save": ({"sheets": blank, "click": "o-wikidata_same_person-yes"}, "#key=" + KEY),
@@ -187,6 +231,22 @@ def main() -> None:
                            "otherTab": {"at": 3000, "rowAt": 7000, "name": "r020.S01", "coll": "answers", "id": item2,
                                         "body": {"item": item2, "wikidata_same_person": "no"}}}, "#key=" + KEY),
         "hideunflushed": ({"sheets": blank, "click": "o-wikidata_same_person-yes", "hideAt": 1600}, "#key=" + KEY),
+        # Old 1-package tab vs 5-package remote: zero-click boot must make 0 PUTs; an edit preserves extra rows verbatim.
+        "oldtab_boot": ({"sheets": multi}, "#key=" + KEY),
+        "oldtab_boot_quirks": ({"sheets": multi_quirks}, "#key=" + KEY),
+        "oldtab_edit": ({"sheets": multi, "click": "o-wikidata_same_person-yes"}, "#key=" + KEY),
+        "oldtab_refocus": ({"sheets": blank, "refocusAt": 2500,
+                            "getSeq": {f: [blank[f], multi[f]] for f in ("composers_sheet.tsv", "works_sheet.tsv")}},
+                           "#key=" + KEY),
+        "oldtab_conflict_expand": ({"sheets": blank, "putStatuses": [409],
+                                    "getSeq": {f: [blank[f], multi[f]] for f in ("composers_sheet.tsv", "works_sheet.tsv")},
+                                    "click": "o-wikidata_same_person-yes"}, "#key=" + KEY),
+        "oldtab_other_dirty": ({"sheets": multi, "click": "o-wikidata_same_person-yes",
+                                "otherTab": {"at": 500, "name": "r020.S01", "coll": "answers", "id": item_extra,
+                                             "body": {"item": item_extra, "wikidata_same_person": "yes"}}}, "#key=" + KEY),
+        "oldtab_guard_cols": ({"sheets": extra_col, "click": "o-wikidata_same_person-yes",
+                               "seedLs": {"goldset.r020.S01.answers": {item2: {"item": item2, "styles": "romantic"}}}},
+                              "#key=" + KEY),
     }
     work = Path(tempfile.mkdtemp(prefix="formcheck-"))
     root = work / "site"; root.mkdir()
@@ -198,15 +258,22 @@ def main() -> None:
     try:
         for name, (cfg, _) in scenarios.items():
             write_page(name, cfg, root)
+        write_page("oldtab_guard_drop", {"sheets": multi}, root, drop_remote=True)
+        write_page("upgraded_expand", {"sheets": answered}, root, kit_dir=KIT_ALL)
         write_page("drafts1", {"sheets": blank, "click": "o-wikidata_same_person-yes"}, root)
         write_page("drafts2", {"sheets": answered2}, root)
+        write_page("oldtab_drafts2", {"sheets": multi_answered2}, root)
         urls = {name: f"http://127.0.0.1:{port}/{name}.html{h}" for name, (_, h) in scenarios.items()}
+        urls["oldtab_guard_drop"] = f"http://127.0.0.1:{port}/oldtab_guard_drop.html#key={KEY}"
+        urls["upgraded_expand"] = f"http://127.0.0.1:{port}/upgraded_expand.html#key={KEY}"
         urls["drafts"] = f"http://127.0.0.1:{port}/drafts1.html|http://127.0.0.1:{port}/drafts2.html#key={KEY}"
+        urls["oldtab_drafts"] = f"http://127.0.0.1:{port}/drafts1.html|http://127.0.0.1:{port}/oldtab_drafts2.html#key={KEY}"
         r = run_all(urls, work)
     finally:
         server.terminate()
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(KIT, ignore_errors=True)
+        shutil.rmtree(KIT_ALL, ignore_errors=True)
     for name, res in r.items():
         if "error" in res:
             check(name, False, res["error"])
@@ -357,6 +424,121 @@ def main() -> None:
             check("drafts", r1.get("wikidata_same_person") == "yes" and r2.get("wikidata_same_person") == "no",
                   "PUT holds draft row 1 and remote row 2")
         check("drafts", s["dirty"] == [], f"no row left marked after the commit (got {len(s['dirty'])})")
+
+    multi_lines = multi_sheets["composers_sheet.tsv"].split("\n")
+
+    s = r["oldtab_boot"]
+    if "error" not in s:
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_boot", len(puts) == 0, f"zero-click boot against 5-package remote makes 0 PUTs (got {len(puts)})")
+        check("oldtab_boot", s["conn"] == "Connected to GitHub", f"top bar: '{s['conn']}'")
+        check("oldtab_boot", s["banner"] == "", f"no banner (got '{s['banner']}')")
+
+    s = r["oldtab_edit"]
+    if "error" not in s:
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_edit", len(puts) == 1 and puts[0]["url"] == api + "composers_sheet.tsv",
+              f"exactly one PUT to composers_sheet.tsv (got {len(puts)})")
+        if puts:
+            new = base64.b64decode(puts[0]["body"]["content"]).decode("utf-8").split("\n")
+            check("oldtab_edit", len(new) == len(multi_lines) and new[0] == multi_lines[0],
+                  f"keeps full remote row count and header ({len(new)} vs {len(multi_lines)})")
+            r1 = dict(zip(new[0].split("\t"), new[1].split("\t")))
+            check("oldtab_edit", r1.get("wikidata_same_person") == "yes", "row 1 holds the clicked answer")
+            check("oldtab_edit", new[pkg1_n + 1:] == multi_lines[pkg1_n + 1:],
+                  "all extra remote rows (packages 2-5) preserved byte for byte")
+        check("oldtab_edit", s["dirty"] == [], f"no row left marked (got {len(s['dirty'])})")
+        check("oldtab_edit", s["conn"].startswith("Saved to GitHub"), f"top bar: '{s['conn']}'")
+        check("oldtab_edit", s["banner"] == "", "no banner")
+
+    s = r["oldtab_refocus"]
+    if "error" not in s:
+        gets = [e for e in s["log"] if e["method"] == "GET"]
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_refocus", len(gets) == 4, f"reloaded both sheets on refocus (got {len(gets)} GETs)")
+        check("oldtab_refocus", len(puts) == 0, f"0 PUTs on refocus against expanded remote (got {len(puts)})")
+        check("oldtab_refocus", s["conn"] == "Connected to GitHub" and s["banner"] == "",
+              f"stays connected without banner (conn='{s['conn']}')")
+
+    s = r["oldtab_conflict_expand"]
+    if "error" not in s:
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_conflict_expand", len(puts) == 2 and puts[0].get("status") == 409 and puts[1].get("status") == 200,
+              f"409 then 200 retry (got {[p.get('status') for p in puts]})")
+        if len(puts) >= 2:
+            new = base64.b64decode(puts[1]["body"]["content"]).decode("utf-8").split("\n")
+            r1 = dict(zip(new[0].split("\t"), new[1].split("\t")))
+            check("oldtab_conflict_expand", r1.get("wikidata_same_person") == "yes"
+                  and new[pkg1_n + 1:] == multi_lines[pkg1_n + 1:],
+                  "retried PUT keeps local row 1 and all expanded remote rows byte for byte")
+        check("oldtab_conflict_expand", s["conn"].startswith("Saved to GitHub"), f"top bar: '{s['conn']}'")
+
+    s = r["oldtab_other_dirty"]
+    if "error" not in s:
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_other_dirty", len(puts) == 1, f"one PUT (got {len(puts)})")
+        check("oldtab_other_dirty", s["dirty"] == ["answers/" + item_extra],
+              f"other-package dirty marker left untouched (got {len(s['dirty'])} markers)")
+
+    s = r["oldtab_guard_cols"]
+    if "error" not in s:
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_guard_cols", len(puts) == 0, f"0 PUTs when remote columns differ (got {len(puts)})")
+        check("oldtab_guard_cols", "Reload the page" in s["banner"] and "different columns" in s["banner"],
+              f"reload banner shown (got '{s['banner']}')")
+        check("oldtab_guard_cols", s["conn"] == "Not saving to GitHub", f"top bar: '{s['conn']}'")
+        check("oldtab_guard_cols", "o-wikidata_same_person-yes" in s["pressed"] and s["dirty"] == ["answers/" + item1],
+              "edit stays in browser and remains marked dirty")
+        check("oldtab_guard_cols", s["answers"].get(item2, {}).get("styles") == "romantic",
+              "pre-existing shared localStorage answers not clobbered by mismatched-column load")
+
+    s = r["oldtab_boot_quirks"]
+    if "error" not in s:
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_boot_quirks", len(puts) == 0,
+              f"0 PUTs on CRLF + trailing blank line + remote metadata/space quirks (got {len(puts)})")
+        check("oldtab_boot_quirks", s["conn"] == "Connected to GitHub" and s["banner"] == "",
+              f"connected cleanly (conn='{s['conn']}')")
+
+    s = r["oldtab_drafts"]
+    if "error" not in s:
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_drafts", len(puts) == 1 and puts[0]["url"] == api + "composers_sheet.tsv",
+              f"exactly one PUT to composers_sheet.tsv (got {len(puts)})")
+        if puts:
+            new = base64.b64decode(puts[0]["body"]["content"]).decode("utf-8").split("\n")
+            r1 = dict(zip(new[0].split("\t"), new[1].split("\t")))
+            r2 = dict(zip(new[0].split("\t"), new[2].split("\t")))
+            check("oldtab_drafts", r1.get("wikidata_same_person") == "yes" and r2.get("wikidata_same_person") == "no"
+                  and new[pkg1_n + 1:] == multi_lines[pkg1_n + 1:],
+                  "PUT merges local draft row 1, remote row 2 and packages 2-5 byte for byte")
+        check("oldtab_drafts", s["dirty"] == [], f"no row left marked after commit (got {len(s['dirty'])})")
+
+    s = r["upgraded_expand"]
+    if "error" not in s:
+        puts = {e["url"].split("/")[-1]: e for e in s["log"] if e["method"] == "PUT"}
+        check("upgraded_expand", set(puts) == {"composers_sheet.tsv", "works_sheet.tsv"},
+              f"expands both sheets cleanly (PUTs: {sorted(puts)})")
+        if "composers_sheet.tsv" in puts:
+            c_new = base64.b64decode(puts["composers_sheet.tsv"]["body"]["content"]).decode("utf-8").split("\n")
+            r1 = dict(zip(c_new[0].split("\t"), c_new[1].split("\t")))
+            check("upgraded_expand", len(c_new) == len(multi_lines)
+                  and r1.get("wikidata_same_person") == "no" and r1.get("notes") == "given elsewhere",
+                  f"composers expanded to {len(c_new) - 2} rows keeping package-1 answers")
+        if "works_sheet.tsv" in puts:
+            w_new = base64.b64decode(puts["works_sheet.tsv"]["body"]["content"]).decode("utf-8").split("\n")
+            check("upgraded_expand", len(w_new) == len(multi_sheets["works_sheet.tsv"].split("\n")),
+                  f"works expanded to {len(w_new) - 2} rows")
+        check("upgraded_expand", s["conn"] == "Connected to GitHub" and s["banner"] == "",
+              f"connected without banner (conn='{s['conn']}', banner='{s['banner']}')")
+
+    s = r["oldtab_guard_drop"]
+    if "error" not in s:
+        puts = [e for e in s["log"] if e["method"] == "PUT"]
+        check("oldtab_guard_drop", len(puts) == 0, f"drop guard blocks truncating PUT (got {len(puts)} PUTs)")
+        check("oldtab_guard_drop", "Reload the page" in s["banner"] and "drop rows" in s["banner"],
+              f"reload banner explains dropped rows (got '{s['banner']}')")
+        check("oldtab_guard_drop", s["conn"] == "Not saving to GitHub", f"top bar: '{s['conn']}'")
 
     print(f"{FAILS} failure(s)")
     sys.exit(1 if FAILS else 0)
