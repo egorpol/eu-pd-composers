@@ -277,3 +277,78 @@ def test_page_wikitext_refetches_a_page_left_without_content():
 
     assert session.calls[1]["pageids"] == "2"
     assert out[2]["wikitext"] == "b" and out[2]["revid"] == 8
+
+
+def test_geninfo_scopes_and_splits_work_template():
+    wikitext = r"""
+{{other|Instrumentation=unrelated}}
+<!-- {{#fte:imslppage|Work Title=Comment}} -->
+{{#fte:imslppage
+|Work Title=Sonata in C{{sharp}} minor
+|Movements/Sections=<score lang="lilypond">\markup{\line{\dynamic"f"}{\italic" x"}}</score>
+<nowiki>}} |Instrumentation=literal</nowiki><!-- }} |Piece Style=comment -->
+|Year/Date of Composition=1854{{EN}}1855
+|Opus/Catalogue Number=Op.38|
+ |Piece Style=Early 20th century|External Links={{CNW|0012}}
+|Instrumentation=clarinet (B{{flat}}), [[Piano|piano]]<br />male chorus {{outer|{{inner}}}}|Tags=foo
+}}
+{{#fte:imslpfile|Instrumentation=other}}
+"""
+    assert imslp.parse_imslppage_geninfo(wikitext) == {
+        "Work Title": "Sonata in C♯ minor",
+        "Year/Date of Composition": "1854–1855",
+        "Opus/Catalogue Number": "Op.38",
+        "Piece Style": "Early 20th century",
+        "Instrumentation": "clarinet (B♭), piano male chorus",
+    }
+
+
+def test_geninfo_expands_text_templates():
+    wikitext = (
+        "{{#fte:imslppage|Work Title={{LinkName|First|Last}} {{LinkCompS|A|B|Label}} "
+        "{{LinkComp|C|D}} {{Version|II}} in {{Key|G{{Natural}}}}"
+        "|Year/Date of Composition=1900{{EM}}1901|Instrumentation=voice<br/>piano<BR>harp}}"
+    )
+    assert imslp.parse_imslppage_geninfo(wikitext) == {
+        "Work Title": "First Last Label C D Version II in G♮",
+        "Year/Date of Composition": "1900—1901",
+        "Instrumentation": "voice piano harp",
+    }
+
+
+def test_geninfo_ignores_disambiguation_pages():
+    assert imslp.parse_imslppage_geninfo("{{disambig|Instrumentation=voice}}") == {}
+
+
+def test_geninfo_keeps_first_nonempty_duplicate_field():
+    wikitext = (
+        "{{#fte:imslppage|Year/Date of Composition=|Year/Date of Composition=1929-42"
+        "|Year/Date of Composition=}}"
+    )
+    assert imslp.parse_imslppage_geninfo(wikitext) == {"Year/Date of Composition": "1929-42"}
+
+
+def test_geninfo_template_inside_wikilink_and_unclosed_template():
+    wikitext = (
+        "{{#fte:imslppage"
+        "|Work Title=[[Sonata in C{{sharp}} minor|{{Version|A}} in C{{sharp}}]]"
+        "|Notes=<nowiki/>text"
+        "|Instrumentation=piano"
+        "|Comments=<nowiki>end</nowiki>"
+    )
+    assert imslp.parse_imslppage_geninfo(wikitext) == {
+        "Work Title": "Version A in C♯",
+        "Instrumentation": "piano",
+    }
+
+
+def test_filter_genre_categories_keeps_new_forms():
+    categories = [
+        "Operettas", "Musicals", "Mélodies", "Chansons", "Arias", "Requiems", "Motets",
+        "Sextets", "Septets", "Octets", "Studies", "Methods", "Exercises", "Mazurkas",
+        "Polonaises", "Dances", "Symphonic poems", "Film scores", "Incidental music",
+    ]
+    assert imslp.filter_imslp_genre_categories(
+        ["For piano", *categories, "Scores published by Foo", "Bach, Johann Sebastian"],
+        "Category:Bach,_Johann_Sebastian",
+    ) == ["For piano", *categories]

@@ -265,3 +265,62 @@ def test_qa_flags_canonical_order():
     assert common.QA_FLAG_ORDER[:len(wikidata_enrich.QA_FLAGS)] == wikidata_enrich.QA_FLAGS
     assert common.qa_flags_join(["zz", "manual_override", "gnd_from_lobid", "aa", "birth_imprecise", "gnd_from_lobid"]) \
         == "birth_imprecise|gnd_from_lobid|manual_override|zz|aa"
+
+
+def _ranked_claim(value, *, rank="normal", snaktype="value"):
+    return {
+        "rank": rank,
+        "mainsnak": {"snaktype": snaktype, "datavalue": {"value": value}},
+    }
+
+
+def test_deprecated_composer_claims_are_excluded_and_preferred_ordered_first():
+    ent = {
+        "id": "Q999",
+        "claims": {
+            "P31": [_ranked_claim({"id": "Q5"}, rank="deprecated")],
+            "P27": [
+                _ranked_claim({"id": "Q40"}, rank="deprecated"),
+                _ranked_claim({"id": "Q131964"}, rank="normal"),
+                _ranked_claim({"id": "Q533534"}, rank="preferred"),
+            ],
+            "P106": [
+                _ranked_claim({"id": "Q15981151"}, rank="deprecated"),
+                _ranked_claim({"id": "Q36834"}, rank="normal"),
+            ],
+            "P136": [
+                _ranked_claim({"id": "Q1413570"}, rank="deprecated"),
+                _ranked_claim({"id": "Q837182"}, rank="normal"),
+            ],
+            "P800": [
+                _ranked_claim({"id": "Q111"}, rank="deprecated"),
+                _ranked_claim({"id": "Q222"}, rank="normal"),
+            ],
+            "P839": [
+                _ranked_claim("Category:Wrong,_Dep", rank="deprecated"),
+                _ranked_claim("Category:Normal,_Comp", rank="normal"),
+                _ranked_claim("Category:Preferred,_Comp", rank="preferred"),
+            ],
+        },
+    }
+    res = enrich_from_entity(ent)
+    assert "not_human" in res["qa_flags"]
+    assert res["citizenship_qids"] == "Q533534|Q131964"
+    assert res["occupations"] == "composer"
+    assert res["style_tags"] == "impressionism"
+    assert res["notable_works_qids"] == "Q222"
+    assert res["imslp_category_p839"] == "Category:Preferred,_Comp"
+
+
+@pytest.mark.parametrize("claims, expected", [
+    ([_ranked_claim("CS", rank="deprecated")], "CS"),
+    ([_ranked_claim("CS", rank="deprecated"), {"rank": "preferred", "mainsnak": {"snaktype": "novalue"}}], "CS"),
+    ([_ranked_claim("DK", rank="deprecated")], "DK"),
+    ([_ranked_claim("SU", rank="normal"), {"rank": "preferred", "mainsnak": {"snaktype": "novalue"}}], "SU"),
+    ([_ranked_claim("DD", rank="deprecated"), _ranked_claim("DE", rank="normal")], "DE"),
+    ([_ranked_claim("XX", rank="normal"), _ranked_claim("yy", rank="preferred")], "YY"),
+    ([_ranked_claim("123", rank="preferred"), _ranked_claim("fr", rank="normal")], "FR"),
+    ([], None),
+])
+def test_iso_code_from_entity_prefers_active_and_keeps_historical_deprecated(claims, expected):
+    assert wikidata_enrich.iso_code_from_entity({"claims": {"P297": claims}}) == expected

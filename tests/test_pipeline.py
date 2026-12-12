@@ -147,8 +147,8 @@ def test_derive_adds_work_evidence_by_default(repository, commands, tmp_path):
     prev, nxt = diff_dumps.read_dump("r001"), diff_dumps.read_dump("r999", staging)
     added = [c for c in nxt["works"].columns if c not in prev["works"].columns]
     assert added == [
-        "imslp_n_players", "imslp_file_hosts", "imslp_style", "imslp_first_published",
-        "imslp_copyright_flags", "imslp_librettists", *OPEN_WORK_COLUMNS,
+        "imslp_n_players", "imslp_file_hosts", "catalogue_number", "imslp_style",
+        "imslp_first_published", "imslp_copyright_flags", "imslp_librettists", *OPEN_WORK_COLUMNS,
     ]
     shared = [c for c in prev["works"].columns if c != "dump_date"]
     pd.testing.assert_frame_equal(prev["works"][shared], nxt["works"][shared])
@@ -175,7 +175,7 @@ def test_refresh_promotes_only_final_and_restores_decisions(repository, commands
         "apply_overrides.py", "refetch_authorities.py", "remap_authorities.py",
         "refetch_composer_pages.py", "remap_imslp_matches.py",
         "refetch_work_files.py", "remap_work_evidence.py",
-        "refetch_work_wikitext.py", "remap_open_licences.py",
+        "refetch_work_wikitext.py", "remap_open_licences.py", "remap_geninfo.py",
         "apply_llm_styles.py", "check_release.py", "export_viewer_json.py", "check_release.py",
     ]
     override_call = next(call for call in calls if call[0] == "apply_overrides.py")
@@ -188,11 +188,11 @@ def test_refresh_promotes_only_final_and_restores_decisions(repository, commands
     assert meta["derived_from_dump_id"] == "r001"
     assert meta["crawl_date"] == "2026-10-09"
     assert meta["pageviews_range"] == ["20251001", "20260930"]
-    assert len(meta["stages"]) == 10
+    assert len(meta["stages"]) == 11
     assert [stage["enrichment"] for stage in meta["stages"]] == [
         "build_dump", "remap_force_ids_pd", "carry_forward", "remap_composers_wikidata",
         "apply_composer_overrides", "remap_authorities", "remap_imslp_identity", "remap_work_evidence",
-        "remap_open_licences", "apply_llm_styles"]
+        "remap_open_licences", "remap_geninfo", "apply_llm_styles"]
     assert all(stage["row_counts"]["works"] == 1 for stage in meta["stages"])
     nxt = diff_dumps.read_dump("r002")
     assert nxt["works"].force_family_src.tolist() == ["llm"]
@@ -423,3 +423,40 @@ def test_real_regression_gate_prevents_promotion(repository, commands, monkeypat
         pipeline.run(pipeline.parse_args(["refresh", "--base", "r001", "--date", "2026-10-09"]))
     assert not any(path.exists() for path in pipeline.dump_paths(data, "r002"))
     assert not any(call[0] == "export_viewer_json.py" for call in commands[0])
+
+
+def test_derive_mines_cached_geninfo_and_keeps_canonical_column_order(repository, commands, tmp_path):
+    _, _, cache, _, _ = repository
+    (cache / "imslp_page_wikitext").mkdir(parents=True)
+    (cache / "imslp_page_wikitext" / "001.json").write_text(json.dumps({
+        "pageid": 1,
+        "title": "Mystery (One)",
+        "missing": False,
+        "redirect": False,
+        "wikitext": (
+            "{{#fte:imslppage"
+            "|Instrumentation=violin, piano"
+            "|Piece Style=Modern"
+            "|Year/Date of Composition=1923{{EN}}1924"
+            "|Opus/Catalogue Number=Op.7}}"
+        ),
+    }), encoding="utf-8")
+    pipeline.run(pipeline.parse_args(["derive", "--from-dump", "r001", "--to", "r002"]))
+    r2 = diff_dumps.read_dump("r002")
+    assert r2["works"].force_family.tolist() == ["solo_instrument"]
+    assert r2["works"].force_family_src.tolist() == ["imslp_geninfo"]
+    assert r2["works"].composition_year.tolist() == ["1923–1924"]
+    assert r2["works"].catalogue_number.tolist() == ["Op.7"]
+    assert list(r2["works"].columns).index("catalogue_number") == list(r2["works"].columns).index("composition_year") + 1
+    assert r2["composers"].work_categories_present.tolist() == ["solo_instrument"]
+
+    # Second default derive (without --preserve-schema) keeps identical column order and values.
+    staged = pipeline.run(pipeline.parse_args([
+        "derive", "--from-dump", "r002", "--to", "r999", "--no-promote", "--staging", str(tmp_path / "stage2"),
+    ]))
+    r999 = diff_dumps.read_dump("r999", staged)
+    assert list(r999["works"].columns) == list(r2["works"].columns)
+    pd.testing.assert_frame_equal(
+        r2["works"].drop(columns="dump_date", errors="ignore"),
+        r999["works"].drop(columns="dump_date", errors="ignore"),
+    )

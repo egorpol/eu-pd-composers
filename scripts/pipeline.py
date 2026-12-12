@@ -21,6 +21,7 @@ import common
 from apply_llm_styles import LLM_STYLE_COLUMNS, default_ledger_path
 from authorities import AUTHORITY_COLUMNS
 from force_family import N_PLAYERS_COLUMN
+from imslp import GENINFO_COLUMNS
 from imslp_work_evidence import EVIDENCE_COLUMNS, FILE_HOSTS_COLUMN
 from open_licences import OPEN_COMPOSER_COLUMNS, OPEN_WORK_COLUMNS
 
@@ -79,15 +80,17 @@ def offline_stages(
 ) -> tuple[str, list[dict[str, Any]]]:
     stages = []
     current = source
+    schema_args = ["--preserve-schema"] if preserve_schema else []
     steps = [
-        ("remap_force.py", ["--preserve-schema"] if preserve_schema else []),
-        ("carry_forward.py", ["--base", base]),
+        ("remap_force.py", schema_args),
+        ("carry_forward.py", ["--base", base, *schema_args]),
         ("remap_composers.py", []),
         ("apply_overrides.py", ["--overrides", str(overrides_path())]),
-        ("remap_authorities.py", ["--preserve-schema"] if preserve_schema else []),
+        ("remap_authorities.py", schema_args),
         ("remap_imslp_matches.py", []),
-        ("remap_work_evidence.py", ["--preserve-schema"] if preserve_schema else []),
-        ("remap_open_licences.py", ["--preserve-schema"] if preserve_schema else []),
+        ("remap_work_evidence.py", schema_args),
+        ("remap_open_licences.py", schema_args),
+        ("remap_geninfo.py", schema_args),
         ("apply_llm_styles.py", ["--ledger", str(default_ledger_path())]),
     ]
     for number, (script, extra) in enumerate(steps, start=1):
@@ -122,7 +125,7 @@ def prepare_result(
             removed = [c for c in original.columns if c not in frame.columns]
             # derive adds only supported evidence columns; --preserve-schema forbids any change.
             allowed = () if preserve_schema else (
-                (*EVIDENCE_COLUMNS, FILE_HOSTS_COLUMN, N_PLAYERS_COLUMN, *OPEN_WORK_COLUMNS)
+                (*EVIDENCE_COLUMNS, FILE_HOSTS_COLUMN, N_PLAYERS_COLUMN, *OPEN_WORK_COLUMNS, *GENINFO_COLUMNS)
                 if stem == "works"
                 else (*LLM_STYLE_COLUMNS, *AUTHORITY_COLUMNS, *OPEN_COMPOSER_COLUMNS)
             )

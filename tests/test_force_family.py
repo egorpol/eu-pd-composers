@@ -6,6 +6,7 @@ from force_family import (
     force_family_from_categories,
     force_family_from_for_category,
     force_family_from_instrumentation,
+    map_force_family_with_geninfo,
     map_genre_form,
     n_players_from_categories,
 )
@@ -90,6 +91,24 @@ def test_for_category(token, family):
         ("For 3 players|For violin, cello, piano|Trios", "chamber"),
         ("For 2 players|Sonatas", "chamber"),
         ("Quartets", "chamber"),
+        ("For piano|Etudes|Studies|Methods|Exercises|Symphonic poems", "piano_solo"),
+        ("For 2 players|Studies", "chamber"),
+        ("Studies", "pedagogical"),
+        ("Symphonic poems", "orchestral"),
+        ("For voice, violin, organ|Motets", "solo_voice"),
+        ("For 3 cellos, piano|Requiems", "chamber"),
+        ("For organ|Requiems", "organ"),
+        ("Requiems|Motets", "choral"),
+        ("For strings|Arias|Chansons|Mélodies", "orchestral"),
+        ("Arias|Chansons|Mélodies", "solo_voice"),
+        ("For voices, mixed chorus, orchestra|Incidental music", "film_media"),
+        ("For piano 4 hands|Incidental music", "film_media"),
+        ("For orchestra|Film scores", "film_media"),
+        ("For tape|Film scores", "film_media"),
+        ("Ballets|Incidental music", "stage_ballet"),
+        ("Operettas|Ballets|Incidental music", "stage_opera"),
+        ("For voices, orchestra|Musicals", "stage_opera"),
+        ("Sextets|Septets|Octets", "chamber"),
         # existing precedence rules
         ("Concertos|For 2 players|For violin, piano", "concerto"),
         ("Operas|For orchestra with soloists", "stage_opera"),
@@ -160,7 +179,48 @@ def test_n_players(cell, expected):
         ("For voice, piano|Songs", "Dichterliebe, a song cycle", "song_cycle"),
         ("For piano|Pieces|For guitar (arr)", "Romance", "arrangement"),
         ("For piano|Pieces", "Romance", ""),
+        ("For orchestra|Variations", "Symphonic Variations, Op.78", "variations"),
+        ("For orchestra|Overtures", "Ouverture symphonique", "overture_tone_poem"),
+        ("For orchestra", "Symphonic Poem, Op.14", "overture_tone_poem"),
+        ("For piano, orchestra", "Poëme symphonique, Op.37", "overture_tone_poem"),
+        ("For orchestra", "Symphonisches Tongedicht, Op.32a, BV 240", "overture_tone_poem"),
+        ("For orchestra|Suites", "Suite Symphonique", "suite"),
+        ("For 1 player|For organ", "Etude Symphonique, Op.78", "etude"),
+        ("For orchestra", "Pastorale for Symphony Orchestra", ""),
+        ("For strings|Suites", "Simple Symphony No.1", "symphony"),
+        ("For wind ensemble|Pieces", "Symphonies of Wind Instruments, K036", "symphony"),
+        ("For 1 player|For organ|Pieces", "Symphonie-choral", "symphony"),
+        ("For strings", "Symphoniette, Op.363", "symphony"),
+        ("For 1 player|For piano|Studies", "20 Études", "etude"),
+        ("For orchestra|Symphonic poems", "Les Préludes", "overture_tone_poem"),
+        ("For piano|Polonaises", "Polonaise in B", "dance"),
+        ("For organ|Requiems", "In memoriam", "mass_requiem"),
     ],
 )
 def test_genre_form(cell, title, form):
     assert map_genre_form(cell, title) == form
+
+
+@pytest.mark.parametrize("adjective", [
+    "symphonic", "symphonique", "symphoniques", "symphonische", "symphonisches",
+    "symphonischer", "symphonisk",
+])
+def test_symphony_form_excludes_adjectives(adjective):
+    assert map_genre_form("For orchestra", f"Allegro {adjective}") == ""
+
+
+@pytest.mark.parametrize("genre, title, instrumentation, prior, expected", [
+    ("", "Florellen, Op.63", "unknown for the original", ("piano_solo", "llm"), ("piano_solo", "llm")),
+    ("", "Sonata for Violin", "unknown for the original", ("", ""), ("solo_instrument", "title")),
+    ("", "Untitled", "carillon", ("", ""), ("other", "imslp_geninfo")),
+    ("", "Fugato in C minor", "piano", ("organ", "llm"), ("piano_solo", "imslp_geninfo")),
+    ("For violin", "Sonata", "carillon", ("other", "imslp_geninfo"), ("solo_instrument", "imslp_tags")),
+    ("", "Sonata for Violin", "carillon", ("other", "imslp_geninfo"), ("solo_instrument", "title")),
+    ("", "Untitled", "carillon", ("piano_solo", "title"), ("other", "imslp_geninfo")),
+    ("", "Untitled", "carillon", ("chamber", "imslp_geninfo"), ("chamber", "imslp_geninfo")),
+    ("", "Untitled", "carillon", ("other", "llm_grok"), ("other", "llm_grok")),
+])
+def test_geninfo_force_precedence(genre, title, instrumentation, prior, expected):
+    assert map_force_family_with_geninfo(
+        genre, title, instrumentation, current_family=prior[0], current_src=prior[1], recompute=True,
+    ) == expected
