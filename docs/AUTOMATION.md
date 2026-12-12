@@ -23,14 +23,17 @@ That command copies the base revision into a staging directory (`.pipeline-*`, k
 6. `refetch_authorities.py` + `remap_authorities.py`: `gnd_id` / `viaf_id` from Wikidata, a lobid name search for composers without a Wikidata GND id, and the GND death-year check (lobid.org, ≤ 4 requests/s, about 450 requests);
 7. `refetch_composer_pages.py` + `remap_imslp_matches.py`: IMSLP identity check;
 8. `refetch_work_files.py` + `remap_work_evidence.py`: work-level IMSLP style, publication, rights categories and librettists, plus `has_files` and `imslp_file_hosts` from the files each work page links (about 600 more IMSLP requests);
-9. `apply_llm_styles.py`: replays the committed LLM style ledger into the `llm_style_*` columns (no model calls);
-10. release gates in staging, then promotion of **only the final stage** as one new revision, the viewer export, and the gates again against the real `data/`.
+9. `refetch_work_wikitext.py` + `remap_open_licences.py` collect and derive open-licence evidence;
+10. `apply_llm_styles.py`: replays the committed LLM style ledger into the `llm_style_*` columns (no model calls);
+11. release gates in staging, then promotion of **only the final stage** as one new revision, the viewer export, and the gates again against the real `data/`.
 
 On success it writes `data/{composers,works}_rNEXT.tsv`, `data/dump_meta_rNEXT.json`, re-exports `viewer/data/`, and prints `REVISION=rNEXT` as its last stdout line. Any failure exits non-zero and promotes nothing.
 
 Earlier **LLM** and **GenInfo** decisions are **carried forward** where the new crawl still leaves a work unclassified (same trust order as the manual pipeline: IMSLP tags → GenInfo → title → prior `llm*` fills). The refresh job does **not** call models in CI; residual LLM passes stay a maintained, approved local step (see [`PIPELINE.md`](PIPELINE.md)).
 
-Expect roughly **2–2.5 hours** wall time for a cold crawl: on the order of **~6k IMSLP API requests**, capped at **≤ 1 request/s** for every IMSLP call by `common.request_json` (`EU_PD_IMSLP_MIN_INTERVAL`, default 1.0 s), plus about 15 minutes of Wikimedia pageviews, using the contact User-Agent from `scripts/common.py` (`eu-pd-composers/…; research dump builder` + repo URL).
+At r021 scale, batches of 50 cut the base category-existence requests from 3,369 to 68 and the base work-category requests from 1,346 per-composer batches to 581 across 29,033 unique work pages. That saves 4,066 request starts in those two stages on a cold cache, about 68 minutes of request-start spacing at the default cap. Actual wall time depends on cache hits, continuation, network latency, and the other refresh stages.
+
+`common.request_json` caps IMSLP request starts at **≤ 1 request/s** by default (`EU_PD_IMSLP_MIN_INTERVAL=1.0`) and uses the contact User-Agent from `scripts/common.py` (`eu-pd-composers/…; research dump builder` + repo URL). The four IMSLP refetch scripts default to zero extra post-response delay and accept `--sleep` to add one.
 
 After the pipeline, the workflow always re-runs offline checks in-process:
 
@@ -40,7 +43,9 @@ After the pipeline, the workflow always re-runs offline checks in-process:
 
 If `summary.json` has `has_data_changes: false`, the job finishes successfully **without** a PR. Otherwise it removes the PREV dump files from the tree (repo policy: only the latest revision lives under `data/`; older ones remain in git history), commits the new dump + `viewer/data`, pushes `refresh/<rNEXT>-<date>`, and opens a PR whose body is a short header plus `diff.md`.
 
-**January runs** recompute EU-style PD labels against the new calendar year (death-year + 71 heuristic), so expect more `pd_flips` at the start of the year even when IMSLP content is quiet.
+The release check validates open-licence tokens and cross-field consistency, EU PD arithmetic including years remaining, and viewer composer IDs, counts, and PD reference year where available. Against a baseline, a drop of more than five percentage points in open-licence, IMSLP style, or LLM style coverage blocks promotion.
+
+**January runs** recompute EU-style PD labels against the new calendar year (death-year + 71 heuristic). The release check warns if more than 20% of at least 10 works in the newly-PD cohort still carry `nonpd_eu`. Before a new snapshot arrives, the viewer uses the current calendar year for PD labels and marks older IMSLP EU warnings for the affected composers. [Viewer details](../viewer/README.md)
 
 ## Run it manually
 

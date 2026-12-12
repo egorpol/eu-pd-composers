@@ -23,6 +23,7 @@ import common  # noqa: E402
 from authorities import AUTHORITY_COLUMNS, GND_ID_RE, VIAF_ID_RE  # noqa: E402
 from common import dump_meta_path, dump_tsv_path  # noqa: E402
 from force_family import N_PLAYERS_COLUMN, force_family_from_categories  # noqa: E402
+from imslp_licences import is_open_licence  # noqa: E402
 from imslp_work_evidence import COPYRIGHT_TOKENS, FILE_HOSTS, FILE_HOSTS_COLUMN  # noqa: E402
 from lc_crosswalk import crosswalk_errors, load_crosswalk  # noqa: E402
 from style_vocab import ERA_SLUG_SET, STYLE_SLUG_SET  # noqa: E402
@@ -37,6 +38,9 @@ MAX_EMPTY_CATEGORY_SHARE = 0.05
 MAX_HAS_FILES_DROP = 0.05
 # Same for composers with a GND or VIAF id (a skipped or failed authority stage).
 MAX_AUTHORITY_DROP = 0.05
+MAX_OPEN_LICENCE_DROP = 0.05
+MAX_IMSLP_STYLE_DROP = 0.05
+MAX_LLM_STYLE_DROP = 0.05
 
 # Known form / non-genre QIDs that must never appear in STYLE_QID_TO_TAG.
 STYLE_QID_DENYLIST = {
@@ -112,6 +116,42 @@ def check_data_quality(
                       & works["has_files"].map(_as_str).ne("true")).sum()
             if orphan:
                 errors.append(f"works with file hosts but has_files != true: {int(orphan)}")
+
+    # --- Open-licence evidence ---
+    for frame, column in ((works, "imslp_open_licences"), (composers, "open_catalogue_licence")):
+        if column in frame:
+            invalid = {t for value in frame[column].map(_as_str)
+                       for t in common.pipe_split(value) if not is_open_licence(t)}
+            if invalid:
+                errors.append(f"invalid {column} tokens: " + ", ".join(sorted(invalid)))
+    if "imslp_open_scope" in works:
+        scopes = works["imslp_open_scope"].map(_as_str)
+        invalid = set(scopes) - {"", "composition", "edition"}
+        if invalid:
+            errors.append("invalid imslp_open_scope values: " + ", ".join(sorted(invalid)))
+        if "imslp_open_licences" in works:
+            mismatched = scopes.ne("").ne(works["imslp_open_licences"].map(_as_str).ne("")).sum()
+            if mismatched:
+                errors.append(f"imslp_open_scope and imslp_open_licences disagree on {mismatched} works")
+        if "eu_pd_status" in composers:
+            pd_ids = composers.loc[composers["eu_pd_status"].map(_as_str).eq("pd"), "composer_id"].astype(str)
+            pd_compositions = (scopes.eq("composition") & works["composer_id"].astype(str).isin(pd_ids)).sum()
+            if pd_compositions:
+                errors.append(f"imslp_open_scope=composition on {pd_compositions} works of EU PD composers")
+    if {"imslp_open_formats", "imslp_open_licences"} <= set(works):
+        orphan_formats = (works["imslp_open_formats"].map(_as_str).ne("")
+                          & works["imslp_open_licences"].map(_as_str).eq("")).sum()
+        if orphan_formats:
+            errors.append(f"imslp_open_formats without imslp_open_licences on {orphan_formats} works")
+    if "open_catalogue_url" in composers:
+        urls = composers["open_catalogue_url"].map(_as_str)
+        bad_urls = (urls.ne("") & ~urls.str.startswith(("http://", "https://"))).sum()
+        if bad_urls:
+            errors.append(f"open_catalogue_url must start with http:// or https:// on {bad_urls} composers")
+        if "open_catalogue_licence" in composers:
+            orphan_licences = (urls.eq("") & composers["open_catalogue_licence"].map(_as_str).ne("")).sum()
+            if orphan_licences:
+                errors.append(f"open_catalogue_licence without open_catalogue_url on {orphan_licences} composers")
 
     if N_PLAYERS_COLUMN in works:
         bad = sorted({v for v in works[N_PLAYERS_COLUMN].map(_as_str) if v and not re.fullmatch(r"[1-9]\d*(\|[1-9]\d*)*", v)})
@@ -201,21 +241,41 @@ def check_data_quality(
 
     # --- PD arithmetic (death_year + 71 vs. dump year) ---
     created = str(meta.get("pd_reference_year") or meta.get("created_at_utc") or "")
-    if created[:4].isdigit() and {"death_year", "eu_pd_year", "eu_pd_status"} <= set(composers.columns):
-        year = int(created[:4])
+    year = int(created[:4]) if created[:4].isdigit() else None
+    if year is not None and {"death_year", "eu_pd_year", "eu_pd_status"} <= set(composers.columns):
         bad = 0
+        bad_remaining = 0
+        has_remaining = "years_until_eu_pd" in composers
         for r in composers.itertuples():
             death = _as_int(r.death_year)
             if death is None:
                 ok = _as_str(r.eu_pd_status) == "unknown_death"
+                if has_remaining:
+                    bad_remaining += _as_str(r.years_until_eu_pd) != ""
             else:
                 expected = "pd" if death + 71 <= year else "not_pd"
                 ok = _as_int(r.eu_pd_year) == death + 71 and _as_str(r.eu_pd_status) == expected
+                if has_remaining:
+                    remaining = pd.to_numeric(_as_str(r.years_until_eu_pd), errors="coerce")
+                    bad_remaining += remaining != max(death + 71 - year, 0)
             bad += not ok
         if bad:
             errors.append(f"eu_pd_year/eu_pd_status inconsistent with death_year: {bad}")
+        if bad_remaining:
+            errors.append(f"years_until_eu_pd inconsistent with death_year and dump year: {bad_remaining}")
 
     # --- Review items (do not fail the release) ---
+    if year is not None and "eu_pd_year" in composers and "imslp_copyright_flags" in works:
+        cohort = composers.loc[composers["eu_pd_year"].map(_as_int).eq(year), "composer_id"].astype(str)
+        flags = works.loc[works["composer_id"].astype(str).isin(cohort), "imslp_copyright_flags"]
+        if len(flags) >= 10:
+            stale = flags.map(lambda value: "nonpd_eu" in common.pipe_split(value)).sum()
+            share = stale / len(flags)
+            if share > 0.20:
+                warnings.append(
+                    f"newly-PD cohort (eu_pd_year={year}): {stale}/{len(flags)} works ({share:.1%}) "
+                    "still carry nonpd_eu — IMSLP may not have finished its PD Day category update yet"
+                )
     if "imslp_pageid" in works.columns:
         identified = works.loc[works["imslp_pageid"].map(_as_str).ne("")]
         shared = identified.groupby("imslp_pageid")["composer_id"].nunique()
@@ -262,6 +322,16 @@ def check_regressions(
             if round(before - after, 9) > MAX_AUTHORITY_DROP:
                 errors.append(f"composers with {column} fell from {before:.1%} to {after:.1%} "
                               "— authority stage skipped?")
+    for stem, column, previous, following, threshold in (
+        ("works", "imslp_open_licences", previous_works, works, MAX_OPEN_LICENCE_DROP),
+        ("works", "imslp_style", previous_works, works, MAX_IMSLP_STYLE_DROP),
+        ("composers", "llm_style_tags", previous_composers, composers, MAX_LLM_STYLE_DROP),
+    ):
+        if column in previous and column in following and len(previous) and len(following):
+            before = previous[column].map(_as_str).ne("").mean()
+            after = following[column].map(_as_str).ne("").mean()
+            if round(before - after, 9) > threshold:
+                errors.append(f"{stem} with {column} fell from {before:.1%} to {after:.1%}")
     if "composer_id" not in composers or "composer_id" not in previous_composers:
         return errors, ["EU PD status flips and composer additions/removals unavailable: missing composer_id"]
     old = previous_composers.set_index("composer_id")
@@ -419,6 +489,8 @@ def check(dump_id: str, viewer_data: Path | None, against: str | None = None) ->
             errors.append(
                 f"viewer composers.json {len(c_rows)} != TSV {len(composers)}"
             )
+        if {str(r.get("id", "")) for r in c_rows} != set(composers["composer_id"].astype(str)):
+            errors.append("viewer composers.json composer IDs mismatch")
         work_n = sum(len(v) for v in w_map.values())
         if work_n != len(works):
             errors.append(f"viewer works entries {work_n} != TSV {len(works)}")
@@ -427,6 +499,18 @@ def check(dump_id: str, viewer_data: Path | None, against: str | None = None) ->
             errors.append("manifest counts.composers mismatch")
         if int(counts.get("works", -1)) != len(works):
             errors.append("manifest counts.works mismatch")
+        if "composers_with_works" in counts and "works_count_total" in composers:
+            with_works = (composers["works_count_total"].map(_as_int).fillna(0) > 0).sum()
+            if type(counts["composers_with_works"]) is not int or counts["composers_with_works"] != with_works:
+                errors.append("manifest counts.composers_with_works mismatch")
+        if "pd_reference_year" in manifest and "pd_reference_year" in meta:
+            try:
+                reference_year = int(meta["pd_reference_year"])
+            except (TypeError, ValueError, OverflowError):
+                errors.append("invalid meta pd_reference_year")
+            else:
+                if type(manifest["pd_reference_year"]) is not int or manifest["pd_reference_year"] != reference_year:
+                    errors.append("manifest pd_reference_year mismatch")
 
     return errors, warnings
 

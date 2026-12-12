@@ -179,6 +179,7 @@ function bindElements() {
     filtersPanel: document.getElementById("filtersPanel"),
     activeFilterCount: document.getElementById("activeFilterCount"),
     disclaimer: document.getElementById("disclaimer"),
+    stalePdNotice: document.getElementById("stalePdNotice"),
     meta: document.getElementById("meta"),
     announce: document.getElementById("announce"),
     dumpLabel: document.getElementById("dumpLabel"),
@@ -219,6 +220,68 @@ export function pdBucket(euYear, year) {
   if (y === year + 1) return "next";
   if (y <= year + 5) return "soon";
   return "later";
+}
+
+export function dumpReferenceYear(manifest) {
+  if (Number.isInteger(manifest?.pd_reference_year)) return manifest.pd_reference_year;
+  const year = String(manifest?.created_at_utc ?? "").match(/^\d{4}/)?.[0];
+  return year ? Number(year) : null;
+}
+
+export function dumpDateLabel(manifest) {
+  return String(manifest?.created_at_utc ?? "").match(/^\d{4}-\d{2}-\d{2}/)?.[0]
+    || String(dumpReferenceYear(manifest) || "");
+}
+
+export function isNewlyPdSinceDump(euYear, dumpYear, currentYear) {
+  if (!Number.isInteger(dumpYear) || !Number.isInteger(currentYear) || currentYear <= dumpYear) {
+    return false;
+  }
+  if (typeof euYear !== "number" && (typeof euYear !== "string" || !euYear.trim())) return false;
+  const year = Number(euYear);
+  return Number.isFinite(year) && dumpYear < year && year <= currentYear;
+}
+
+function nonPdEuWorkCount(works) {
+  return works.filter((w) => w.cf?.includes("nonpd_eu")).length;
+}
+
+export function newlyPdNoticeText(composers, worksByComposer, manifest, currentYear) {
+  const dumpYear = dumpReferenceYear(manifest);
+  const newlyPd = composers.filter((c) => isNewlyPdSinceDump(c.eu_year, dumpYear, currentYear));
+  if (!newlyPd.length) return "";
+  const rollover = currentYear === dumpYear + 1
+    ? `Public Domain Day ${currentYear} (died ${currentYear - 71})`
+    : `Public Domain Days ${dumpYear + 1}–${currentYear}`;
+  const notice = `${rollover} moved ${newlyPd.length} ${newlyPd.length === 1 ? "composer" : "composers"} into “PD now” (death+70 heuristic) since this dump was built (${dumpDateLabel(manifest)}).`;
+  let totalWorks = 0;
+  let staleWorks = 0;
+  for (const c of newlyPd) {
+    const works = worksByComposer[c.id] || [];
+    totalWorks += works.length;
+    staleWorks += nonPdEuWorkCount(works);
+  }
+  return staleWorks
+    ? `${notice} ${staleWorks} of their ${totalWorks} ${totalWorks === 1 ? "work" : "works"} still carry “not PD in EU” flags from the ${dumpYear} snapshot. Check IMSLP directly until the next refresh.`
+    : notice;
+}
+
+export function composerPdCaveatText(composer, works, manifest, currentYear) {
+  const dumpYear = dumpReferenceYear(manifest);
+  if (!isNewlyPdSinceDump(composer.eu_year, dumpYear, currentYear)) return "";
+  const list = works || [];
+  const staleWorks = nonPdEuWorkCount(list);
+  const lead = `Moved into “PD now” on 1 January ${composer.eu_year} (death+70 heuristic), after this dump was built (${dumpDateLabel(manifest)}).`;
+  if (staleWorks) {
+    const workWord = list.length === 1 ? "work" : "works";
+    const badgeWord = staleWorks === 1 ? "badge" : "badges";
+    const verb = staleWorks === 1 ? "comes" : "come";
+    return `${lead} The IMSLP “not PD in EU” ${badgeWord} below (${staleWorks} of ${list.length} ${workWord}) ${verb} from the ${dumpYear} snapshot and may be outdated. Check IMSLP directly.`;
+  }
+  if (list.length) {
+    return `${lead} IMSLP rights flags below come from the ${dumpYear} snapshot and may be outdated. Check IMSLP directly.`;
+  }
+  return `${lead} IMSLP data here comes from the ${dumpYear} snapshot.`;
 }
 
 /** @deprecated Prefer pdBucket; kept for callers that still pass euStatus. */
@@ -975,11 +1038,21 @@ function openLicenceBadgeHtml(w) {
   return `<span class="ev-badge info open-lic" title="${escapeHtml(OPEN_LICENCE_TOOLTIP)}">${escapeHtml(label)}</span>`;
 }
 
-export function workEvidenceHtml(w) {
+export function workEvidenceHtml(w, opts = {}) {
   const bits = [];
   const cf = w.cf || [];
   for (const badge of CF_BADGES) {
-    if (badge.tokens.some((t) => cf.includes(t))) bits.push(evBadge(badge.label, badge.note, badge.warn));
+    if (!badge.tokens.some((t) => cf.includes(t))) continue;
+    if (opts?.staleNonPdEu && badge.tokens.includes("nonpd_eu")) {
+      const snapshot = opts.dumpYear == null ? "pre-PD snapshot" : `${opts.dumpYear} snapshot`;
+      const dumpDate = opts.dumpDate || opts.dumpYear;
+      const built = dumpDate ? ` when the dump was built (${dumpDate})` : " when the dump was built";
+      const pdDate = opts.euYear == null ? "the composer's EU public-domain date" : `1 January ${opts.euYear}, the composer's EU public-domain date`;
+      const title = `IMSLP flagged this work as not PD in the EU${built}, before ${pdDate}. Check the IMSLP page for current status. ${CF_TOOLTIP}`;
+      bits.push(`<span class="ev-badge stale" title="${escapeHtml(title)}">${escapeHtml(badge.label)} (${escapeHtml(snapshot)})</span>`);
+    } else {
+      bits.push(evBadge(badge.label, badge.note, badge.warn));
+    }
   }
   if (w.hf === false) {
     bits.push(evBadge("IMSLP: no files", "The IMSLP work page links no score or recording.", false));
@@ -1112,6 +1185,13 @@ function renderDetail() {
     return;
   }
   const works = state.worksByComposer[c.id] || [];
+  const pdNote = composerPdCaveatText(c, works, state.manifest, state.currentYear);
+  const evidenceOpts = pdNote ? {
+    staleNonPdEu: true,
+    dumpYear: dumpReferenceYear(state.manifest),
+    dumpDate: dumpDateLabel(state.manifest),
+    euYear: c.eu_year,
+  } : undefined;
   const srcMode = el.labelSrc.value;
   const facetForces = selectedValues(el.force);
 
@@ -1180,7 +1260,7 @@ function renderDetail() {
         .map(
           (w) => `<li${w === picked ? ' class="picked"' : ""}>
             <a href="${escapeHtml(w.u)}" target="_blank" rel="noopener">${escapeHtml(w.t || "Work")}</a>
-            <span class="src">${escapeHtml(w.f)}${w.s ? " · " + escapeHtml(w.s) : ""}</span>${periodChipsHtml(w)}${workEvidenceHtml(w)}
+            <span class="src">${escapeHtml(w.f)}${w.s ? " · " + escapeHtml(w.s) : ""}</span>${periodChipsHtml(w)}${workEvidenceHtml(w, evidenceOpts)}
           </li>`
         )
         .join("")}
@@ -1191,6 +1271,7 @@ function renderDetail() {
     ${state.pickNote ? `<p class="pick-note">${escapeHtml(state.pickNote)}</p>` : ""}
     <h2>${escapeHtml(c.name)}</h2>
     <p class="years">${years ? escapeHtml(years) + " · " : ""}<span class="badge ${escapeHtml(bucket)}">${escapeHtml(liveEuLabel(c.eu_year, state.currentYear))}</span>${euBit}</p>
+    ${pdNote ? `<p class="detail-pd-note" role="note">${escapeHtml(pdNote)}</p>` : ""}
     ${metaLine}
     ${llmDetailHtml(c)}
     <div class="detail-links">${links.join("") || "<span>No external links</span>"}</div>
@@ -1392,6 +1473,9 @@ async function load() {
   state.styleSrcCoverage = computeStyleSrcCoverage(composers);
 
   if (manifest.disclaimer) el.disclaimer.textContent = manifest.disclaimer;
+  const pdNotice = newlyPdNoticeText(composers, worksByComposer, manifest, state.currentYear);
+  el.stalePdNotice.textContent = pdNotice;
+  el.stalePdNotice.hidden = !pdNotice;
   el.dumpLabel.textContent = manifest.dump_label || `dump ${manifest.dump_id}`;
   if (el.euAsOf) el.euAsOf.textContent = `as of ${state.currentYear}`;
   applyPageviewsLabel(manifest.pageviews_window_label || "");

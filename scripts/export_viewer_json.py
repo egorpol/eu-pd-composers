@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -329,6 +330,12 @@ def export(dump_id: str, out_dir: Path) -> None:
             [c["views_window"] for c in composer_rows]
         ),
     }
+    pd_reference_year = meta.get("pd_reference_year")
+    if type(pd_reference_year) is not int:
+        year = re.match(r"[0-9]{4}", str(created_at or ""))
+        pd_reference_year = int(year[0]) if year else None
+    if pd_reference_year is not None:
+        manifest["pd_reference_year"] = pd_reference_year
     manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     def _rel(path: Path) -> str:

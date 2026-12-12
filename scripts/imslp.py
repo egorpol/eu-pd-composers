@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -22,6 +23,8 @@ from common import (
 
 log = logging.getLogger("eu_pd.imslp")
 
+CAT_EXISTS_NAMESPACE = "imslp_cat_exists"
+
 
 def heuristic_category_title(display_name: str) -> str:
     parts = str(display_name).split()
@@ -32,32 +35,75 @@ def heuristic_category_title(display_name: str) -> str:
     return f"Category:{body}"
 
 
-def category_exists(category: str, session: requests.Session) -> bool:
-    cache_key = category
-    cached = cache_get("imslp_cat_exists", cache_key)
-    if cached is not None:
-        return bool(cached.get("exists"))
+def candidate_imslp_category(display_name: str, p839_category: Optional[str]) -> str:
+    if not p839_category:
+        return heuristic_category_title(display_name) if display_name.strip() else ""
+    cat = p839_category if p839_category.startswith("Category:") else f"Category:{p839_category}"
+    return cat.replace(" ", "_")
 
-    title = category if category.startswith("Category:") else f"Category:{category}"
-    data = request_json(
-        session,
-        IMSLP_API,
-        params={
-            "action": "query",
-            "titles": title.replace("_", " "),
-            "format": "json",
-        },
-        sleep_s=0.1,
-    )
-    pages = data.get("query", {}).get("pages", {})
-    exists = bool(pages) and all(int(pid) > 0 for pid in pages.keys())
-    # Missing pages use pageid -1
-    for page in pages.values():
-        if page.get("missing") is not None or page.get("pageid", -1) < 0:
-            exists = False
-            break
-    cache_set("imslp_cat_exists", cache_key, {"exists": exists})
-    return exists
+
+def check_categories_exist(
+    categories: list[str],
+    session: requests.Session,
+    *,
+    use_cache: bool = True,
+    batch_size: int = 50,
+    sleep_s: float = 0.0,
+) -> dict[str, bool]:
+    """Verify composer categories in title batches, preserving the original cache keys."""
+    out = dict.fromkeys(categories, False)
+    pending: dict[str, list[str]] = {}
+    for category in out:
+        if not category.strip():
+            continue
+        if "|" in category:
+            if use_cache:
+                # The cache filename sanitizer maps pipes and underscores alike.
+                # Keep invalid titles from poisoning valid titles' existing keys.
+                key = f".invalid-pipe-{sha256(category.encode()).hexdigest()}"
+                if cache_get(CAT_EXISTS_NAMESPACE, key) is None:
+                    cache_set(CAT_EXISTS_NAMESPACE, key, {"exists": False})
+            continue
+        if use_cache:
+            cached = cache_get(CAT_EXISTS_NAMESPACE, category)
+            if cached is not None:
+                out[category] = bool(cached.get("exists"))
+                continue
+        title = category if category.startswith("Category:") else f"Category:{category}"
+        pending.setdefault(title.replace("_", " "), []).append(category)
+
+    titles = list(pending)
+    for i in range(0, len(titles), batch_size):
+        batch = titles[i : i + batch_size]
+        data = request_json(
+            session,
+            IMSLP_API,
+            params={"action": "query", "titles": "|".join(batch), "format": "json"},
+            sleep_s=sleep_s,
+        )
+        if data.get("error"):
+            raise RuntimeError(f"IMSLP API error for titles batch: {data['error']}")
+        query = data.get("query") or {}
+        normalized = {row["from"]: row["to"] for row in query.get("normalized") or []}
+        pages = list((query.get("pages") or {}).values())
+        by_title = {page["title"]: page for page in pages if "title" in page}
+        if len(batch) == 1 and len(pages) == 1 and "title" not in pages[0]:
+            by_title[normalized.get(batch[0], batch[0])] = pages[0]
+        for title in batch:
+            page = by_title.get(normalized.get(title, title), {})
+            exists = (
+                "missing" not in page and "invalid" not in page
+                and int(page.get("pageid", -1)) > 0
+            )
+            for category in pending[title]:
+                out[category] = exists
+                if use_cache:
+                    cache_set(CAT_EXISTS_NAMESPACE, category, {"exists": exists})
+    return out
+
+
+def category_exists(category: str, session: requests.Session, *, use_cache: bool = True) -> bool:
+    return check_categories_exist([category], session, use_cache=use_cache)[category]
 
 
 def match_imslp(
@@ -65,13 +111,18 @@ def match_imslp(
     display_name: str,
     p839_category: Optional[str],
     session: requests.Session,
+    exists_map: Optional[dict[str, bool]] = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Resolve IMSLP composer category with provenance."""
+    cat = candidate_imslp_category(display_name, p839_category)
+    if exists_map is not None and cat in exists_map:
+        exists = exists_map[cat]
+    else:
+        exists = category_exists(cat, session, use_cache=use_cache)
     if p839_category:
-        cat = p839_category if p839_category.startswith("Category:") else f"Category:{p839_category}"
-        cat = cat.replace(" ", "_")
         # Trust Wikidata P839; still verify the page exists.
-        if category_exists(cat, session):
+        if exists:
             return {
                 "imslp_category": cat,
                 "imslp_url": imslp_category_to_url(cat),
@@ -85,11 +136,10 @@ def match_imslp(
             "imslp_match_method": "wikidata_p839",
         }
 
-    heuristic = heuristic_category_title(display_name)
-    if category_exists(heuristic, session):
+    if exists:
         return {
-            "imslp_category": heuristic,
-            "imslp_url": imslp_category_to_url(heuristic),
+            "imslp_category": cat,
+            "imslp_url": imslp_category_to_url(cat),
             "imslp_match_status": "unverified_heuristic",
             "imslp_match_method": "exact_name",
         }
@@ -107,6 +157,7 @@ def list_category_works(
     session: requests.Session,
     *,
     use_cache: bool = True,
+    sleep_s: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Return IMSLP work pages in a composer category (paginated)."""
     cat = category if category.startswith("Category:") else f"Category:{category}"
@@ -129,7 +180,7 @@ def list_category_works(
         }
         if cont:
             params["cmcontinue"] = cont
-        data = request_json(session, IMSLP_API, params=params, timeout=60, sleep_s=0.15)
+        data = request_json(session, IMSLP_API, params=params, timeout=60, sleep_s=sleep_s)
         for member in data.get("query", {}).get("categorymembers", []):
             title = member.get("title") or ""
             # Skip talk / non-main if any slip through
@@ -260,7 +311,7 @@ def fetch_page_categories(
     *,
     use_cache: bool = True,
     batch_size: int = 50,
-    sleep_s: float = 0.15,
+    sleep_s: float = 0.0,
 ) -> dict[int, dict[str, Any]]:
     """Map IMSLP page ids → {title, categories, missing, redirect, fetched_at}.
 
@@ -287,7 +338,7 @@ def fetch_page_files(
     *,
     use_cache: bool = True,
     batch_size: int = 50,
-    sleep_s: float = 0.15,
+    sleep_s: float = 0.0,
 ) -> dict[int, dict[str, Any]]:
     """Map IMSLP page ids → {title, images, missing, redirect, fetched_at}.
 
@@ -312,7 +363,7 @@ def fetch_page_wikitext(
     *,
     use_cache: bool = True,
     batch_size: int = 50,
-    sleep_s: float = 0.15,
+    sleep_s: float = 0.0,
 ) -> dict[int, dict[str, Any]]:
     """Map IMSLP page ids → {title, wikitext, revid, timestamp, missing, redirect, fetched_at}.
 
@@ -392,7 +443,7 @@ def fetch_category_pages(
     *,
     use_cache: bool = True,
     batch_size: int = 50,
-    sleep_s: float = 0.15,
+    sleep_s: float = 0.0,
 ) -> dict[str, dict[str, Any]]:
     """Map composer category titles → {title, resolved_title, wikitext, missing, redirect, fetched_at}.
 
@@ -460,6 +511,7 @@ def work_has_files(
     session: requests.Session,
     *,
     use_cache: bool = True,
+    sleep_s: float = 0.0,
 ) -> Optional[bool]:
     """Best-effort: parse work page HTML for File: links / pdf mentions."""
     if use_cache:
@@ -478,7 +530,7 @@ def work_has_files(
                 "format": "json",
             },
             timeout=60,
-            sleep_s=0.2,
+            sleep_s=sleep_s,
         )
         html = (data.get("parse") or {}).get("text", {}).get("*", "")
         has = bool(re.search(r"/wiki/File:", html, re.I)) or (
@@ -532,6 +584,7 @@ def fetch_work_geninfo(
     session: requests.Session,
     *,
     use_cache: bool = True,
+    sleep_s: float = 0.0,
 ) -> dict[str, Any]:
     """Fetch IMSLP work-page General Information (cached)."""
     if use_cache:
@@ -559,7 +612,7 @@ def fetch_work_geninfo(
                 "format": "json",
             },
             timeout=60,
-            sleep_s=0.15,
+            sleep_s=sleep_s,
         )
         if data.get("error"):
             payload["error"] = str(data["error"].get("info") or data["error"])
@@ -644,12 +697,17 @@ def works_rows_for_composer(
     session: requests.Session,
     fetch_categories: bool = True,
     fetch_has_files: bool = False,
+    members: Optional[list[dict[str, Any]]] = None,
+    cats_map: Optional[dict[int, dict[str, Any]]] = None,
+    use_cache: bool = True,
 ) -> list[dict[str, Any]]:
-    members = list_category_works(category, session)
-    pageids = [int(m["pageid"]) for m in members if m.get("pageid") is not None]
-    cats_map: dict[int, dict[str, Any]] = {}
-    if fetch_categories and pageids:
-        cats_map = fetch_page_categories(pageids, session)
+    if members is None:
+        members = list_category_works(category, session, use_cache=use_cache)
+    if fetch_categories and cats_map is None:
+        pageids = [int(m["pageid"]) for m in members if m.get("pageid") is not None]
+        cats_map = fetch_page_categories(pageids, session, use_cache=use_cache) if pageids else {}
+    if not fetch_categories or cats_map is None:
+        cats_map = {}
 
     now = datetime.now(timezone.utc).isoformat()
     rows: list[dict[str, Any]] = []
@@ -660,7 +718,7 @@ def works_rows_for_composer(
         genres = filter_imslp_genre_categories((page or {}).get("categories", []), category)
         has_files = ""
         if fetch_has_files:
-            hf = work_has_files(title, session)
+            hf = work_has_files(title, session, use_cache=use_cache)
             has_files = "" if hf is None else ("true" if hf else "false")
 
         rows.append(
