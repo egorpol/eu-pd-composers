@@ -3,6 +3,8 @@
 import argparse
 import json
 import re
+import shutil
+import subprocess
 
 import pandas as pd
 import pytest
@@ -811,3 +813,279 @@ def test_pooled_score_merges_contributors_and_reports_alpha(tmp_path, monkeypatc
     solo = gs.run_score(argparse.Namespace(dump="r900", gold_dir=None, out=str(tmp_path / "s02.md"), json=None,
                                            annotator="S02", compare=None, pool=False))
     assert solo["composers"]["annotated"] == len(core) + 1 and solo["works"]["annotated"] == 0
+
+
+def test_style_sources_three_model_voting_rules():
+    sol, grok, haiku = gs.GROUNDED_POLICY_LABELLERS
+    rows = pd.DataFrame({
+        "composer_id": ["Q1", "Q2", "Q3", "Q4", "Q5"],
+        "stratum": ["s"] * 5, "stratum_size": [50] * 5,
+        "styles": ["romantic|national_folk", "modern", "baroque", "serialism", "unknown"],
+        "primary_period": ["romantic", "modern", "baroque", "modern", "unknown"],
+        "style_source": ["Grove", "MGG", "Grove", "MGG", ""],
+        "dump_llm_style_tags": ["romantic", "", "baroque", "", "romantic"],
+        "dump_llm_style_period": ["romantic", "", "baroque", "", "romantic"],
+        "dump_style_tags": ["", "", "", "", ""], "dump_style_tags_src": ["", "", "", "", ""],
+    })
+    # Q1: Sol=[romantic, romantic, national_folk], Grok=[romantic, impressionism], Haiku=[romantic, national_folk]
+    #     -> 2of3={romantic, national_folk}, 3of3={romantic}, 1of3={romantic, national_folk, impressionism};
+    #     periods: romantic, late_romantic, romantic -> 2of3=romantic, 3of3=""
+    # Q2: Sol=[modern], Grok=[modern], Haiku missing -> 2of3={modern}, 3of3=set(), 1of3={modern};
+    #     periods: modern, modern, missing -> 2of3=modern, 3of3=""
+    # Q3: Sol=[baroque], Grok=[baroque], Haiku=[baroque] -> all 3 agree on tag & period
+    # Q4: missing from all 3 models (like ungrounded composers with no Wikipedia lead) -> empty tags for all rules
+    # Q5: human marked unknown -> excluded from tag metrics
+    labellers = {
+        sol: {
+            "Q1": {"styles": ["romantic", "romantic", "national_folk"], "primary_period": "romantic"},
+            "Q2": {"styles": ["modern"], "primary_period": "modern"},
+            "Q3": {"styles": ["baroque"], "primary_period": "baroque"},
+            "Q5": {"styles": ["romantic"], "primary_period": "romantic"},
+        },
+        grok: {
+            "Q1": {"styles": ["romantic", "impressionism"], "primary_period": "late_romantic"},
+            "Q2": {"styles": ["modern"], "primary_period": "modern"},
+            "Q3": {"styles": ["baroque"], "primary_period": "baroque"},
+            "Q5": {"styles": ["romantic"], "primary_period": "romantic"},
+        },
+        haiku: {
+            "Q1": {"styles": ["romantic", "national_folk"], "primary_period": "romantic"},
+            "Q3": {"styles": ["baroque"], "primary_period": "baroque"},
+            "Q5": {"styles": ["romantic"], "primary_period": "romantic"},
+        },
+    }
+    out = gs.style_sources(rows, labellers, {})
+    keys = [k for k, v in out.items() if isinstance(v, dict) and "composers" in v]
+    assert keys[:4] == ["LLM consensus (dump)", "LLM 2 of 3 (grounded)", "LLM 3 of 3 (grounded)", "LLM 1 of 3 (grounded)"]
+    v2 = out["LLM 2 of 3 (grounded)"]
+    # 2of3 tags: Q1={romantic, national_folk} (2/2), Q2={modern} (1/1), Q3={baroque} (1/1), Q4={} (0/1).
+    assert v2["composers"] == 4
+    assert (v2["precision_error"]["eligible"], v2["precision_error"]["errors"]) == (4, 0)
+    assert (v2["recall_error"]["eligible"], v2["recall_error"]["errors"]) == (5, 1)  # missed Q4 serialism
+    assert (v2["period_error"]["eligible"], v2["period_error"]["errors"]) == (3, 0)  # Q1, Q2, Q3 all match
+    v3 = out["LLM 3 of 3 (grounded)"]
+    # 3of3 tags: Q1={romantic} (1/2), Q2={} (Haiku missing -> 0/1), Q3={baroque} (1/1), Q4={} (0/1).
+    assert v3["composers"] == 4
+    assert (v3["precision_error"]["eligible"], v3["precision_error"]["errors"]) == (2, 0)
+    assert (v3["recall_error"]["eligible"], v3["recall_error"]["errors"]) == (5, 3)
+    assert (v3["period_error"]["eligible"], v3["period_error"]["errors"]) == (1, 0)  # only Q3 unanimous
+    v1 = out["LLM 1 of 3 (grounded)"]
+    # 1of3 tags: Q1={romantic, national_folk, impressionism} (1 FP), Q2={modern}, Q3={baroque}, Q4={}.
+    assert v1["composers"] == 4
+    assert (v1["precision_error"]["eligible"], v1["precision_error"]["errors"]) == (5, 1)  # impressionism FP
+    assert (v1["recall_error"]["eligible"], v1["recall_error"]["errors"]) == (5, 1)  # Q4 missing
+    assert v1["period_error"]["eligible"] == 0 and v1["period_kappa"] is None  # no single-period 1-of-3 rule
+    # Fewer than all 3 grounded policy labellers → voting rows omitted.
+    partial = gs.style_sources(rows, {sol: labellers[sol], grok: labellers[grok]}, {})
+    assert "LLM 2 of 3 (grounded)" not in partial
+
+
+def test_classify_style_source_and_wikipedia_breakdown():
+    for src in ("Wikipedia", "Wikipédia", "Wikipédia (fr)", "https://en.wikipedia.org/wiki/Foo",
+                "de.wikipedia.org/wiki/Bar", "https://en.m.wikipedia.org/wiki/Baz", "enwiki", "dewiki",
+                "simplewiki", "en-wiki", "de-wiki", "simple-wiki", "Wiki", "wiki", "Grove + Wikipedia"):
+        assert gs.classify_style_source(src) == "wikipedia", src
+    for src in ("Grove https://www.oxfordmusiconline.com/x", "MGG Online", "IMSLP wiki", "ChoralWiki",
+                "non-wiki", "https://imslp.org/wiki/Category:Foo", "https://www.wikidata.org/wiki/Q42", "Wikimedia"):
+        assert gs.classify_style_source(src) == "non_wikipedia", src
+    for src in ("", "   ", None, float("nan")):
+        assert gs.classify_style_source(src) == "unspecified", src
+
+    # Mixed sources across two strata with unequal non-Wikipedia shares: verify domain Horvitz-Thompson weighting.
+    # Stratum a (size 1000, n=4): 3 non-wiki (0 errors), 1 wiki (1 error).
+    # Stratum b (size 1000, n=4): 1 non-wiki (1 error), 3 wiki (0 errors).
+    # Domain estimate for non-wiki: weight_a = weight_b = 250 → (3*250*0 + 1*250*1) / (4*250) = 0.25 (not 0.50!).
+    rows = pd.DataFrame({
+        "composer_id": [f"Q{i}" for i in range(9)],
+        "stratum": ["a"] * 4 + ["b"] * 4 + ["a"],
+        "stratum_size": [1000] * 9,
+        "styles": ["romantic"] * 8 + ["unknown"],
+        "primary_period": ["romantic"] * 8 + ["unknown"],
+        "style_source": ["Grove", "MGG", "https://imslp.org/wiki/Score", "Wikipedia",
+                         "Grove", "https://en.wikipedia.org/wiki/X", "dewiki", "Grove + Wikipedia",
+                         "Wikipedia"],  # unknown row must not count in style_source_counts
+        "dump_llm_style_tags": ["romantic", "romantic", "romantic", "modern",
+                                "modern", "romantic", "romantic", "romantic", "romantic"],
+        "dump_llm_style_period": ["romantic"] * 9,
+        "dump_style_tags": [""] * 9, "dump_style_tags_src": [""] * 9,
+    })
+    out = gs.style_sources(rows, {}, {})
+    assert (out["labelled"], out["unknown"]) == (8, 1)
+    assert out["style_source_counts"] == {"non_wikipedia": 4, "wikipedia": 4, "unspecified": 0}
+    non_wiki = out["by_style_source"]["non_wikipedia"]
+    wiki = out["by_style_source"]["wikipedia"]
+    assert non_wiki["labelled"] == 4 and non_wiki["unknown"] == 0
+    assert wiki["labelled"] == 4 and wiki["unknown"] == 0
+    # Weight_a = 1000/5 = 200 (5 annotated in stratum a including unknown), Weight_b = 1000/4 = 250.
+    # Non-wiki precision error: (3*200*0 + 1*250*1) / (3*200 + 1*250) = 250 / 850.
+    assert non_wiki["LLM consensus (dump)"]["precision_error"]["weighted_rate"] == pytest.approx(250 / 850)
+    # Wiki precision error: (1*200*1 + 3*250*0) / (1*200 + 3*250) = 200 / 950.
+    assert wiki["LLM consensus (dump)"]["precision_error"]["weighted_rate"] == pytest.approx(200 / 950)
+    md = "\n".join(gs._style_table(out))
+    assert "4 non-Wikipedia, 4 Wikipedia" in md
+    assert "#### Non-Wikipedia style sources (4 composers" in md
+    assert "#### Wikipedia-cited style sources (4 composers" in md
+
+    # All-Wikipedia (like S01's 20/20 core): flags independence prominently without duplicating the table.
+    all_wiki = gs.style_sources(rows.assign(style_source="https://en.wikipedia.org/wiki/X"), {}, {})
+    assert all_wiki["style_source_counts"] == {"non_wikipedia": 0, "wikipedia": 8, "unspecified": 0}
+    assert list(all_wiki["by_style_source"]) == ["wikipedia"]
+    md_wiki = "\n".join(gs._style_table(all_wiki))
+    assert "**Note on independence:** 8 of 8 labelled composers cite Wikipedia" in md_wiki
+    assert "#### Wikipedia-cited style sources" not in md_wiki
+
+    # Wikipedia + unspecified (0 non-Wikipedia): notes independence and breaks out the Wikipedia-cited subset.
+    wiki_unspec = gs.style_sources(rows.assign(style_source=["Wikipédia"] * 6 + ["", "", ""]), {}, {})
+    assert wiki_unspec["style_source_counts"] == {"non_wikipedia": 0, "wikipedia": 6, "unspecified": 2}
+    md_wu = "\n".join(gs._style_table(wiki_unspec))
+    assert "The Wikipedia-cited subset is broken out below." in md_wu
+    assert "#### Wikipedia-cited style sources (6 composers" in md_wu
+
+    # Single-row stratum in one domain + multi-row stratum in another produces valid bounded CIs (no NaN).
+    sparse = rows.iloc[[0, 4, 5, 6]].assign(stratum=["solo", "multi", "multi", "multi"],
+                                            style_source=["Grove", "Wikipedia", "Wikipedia", "Wikipedia"])
+    sparse_out = gs.style_sources(sparse, {}, {})
+    for bucket in ("non_wikipedia", "wikipedia"):
+        pe = sparse_out["by_style_source"][bucket]["LLM consensus (dump)"]["precision_error"]
+        lo, hi = pe["weighted_ci"]
+        assert 0.0 <= lo <= pe["weighted_rate"] <= hi <= 1.0
+
+    # Empty rows (no annotated styles) do not fail.
+    empty = gs.style_sources(rows.iloc[0:0], {}, {})
+    assert empty["labelled"] == 0 and empty["by_style_source"] == {}
+
+
+def test_run_score_three_model_voting_and_wiki_split_for_r020_and_r021(tmp_path, monkeypatch):
+    gold = _v2_gold(tmp_path, monkeypatch)
+    read = dict(sep="\t", dtype=str, keep_default_na=False)
+    composers = pd.read_csv(tmp_path / "composers_r900.tsv", **read)
+    works = pd.read_csv(tmp_path / "works_r900.tsv", **read)
+    # Write r020-like dump (2-model llm_style_votes, no llm_period_votes) and r021-like dump (3 models + llm_period_votes).
+    r20 = composers.assign(llm_style_votes="gpt-6.1-sol@low=romantic;grok-4.7-low=romantic", llm_style_src="llm_consensus_grounded_v2")
+    r21 = r20.assign(
+        llm_style_votes="gpt-6.1-sol@low=romantic;grok-4.7-low=romantic;claude-haiku-5-5@low=modern",
+        llm_period_votes="gpt-6.1-sol@low=romantic;grok-4.7-low=romantic;claude-haiku-5-5@low=modern",
+    )
+    for dump_id, frame in (("r020", r20), ("r021", r21)):
+        frame.to_csv(tmp_path / f"composers_{dump_id}.tsv", sep="\t", index=False)
+        works.to_csv(tmp_path / f"works_{dump_id}.tsv", sep="\t", index=False)
+    # Build a synthetic committed-format ledger with all 3 grounded policy labellers + a pilot run to ignore.
+    ledger_path = tmp_path / "style_labels.jsonl"
+    entries = []
+    for cid in composers["composer_id"]:
+        for backend, model, effort, styles, period in (
+            ("codex", "gpt-6.1-sol", "low", ["romantic", "national_folk"], "romantic"),
+            ("cursor", "grok-4.7-low", "", ["romantic"], "romantic"),
+            ("claude", "claude-haiku-5-5", "low", ["national_folk", "modern"], "late_romantic"),
+        ):
+            entries.append({"composer_id": cid, "backend": backend, "model": model, "effort": effort,
+                            "condition": "grounded", "prompt_version": "style-v2", "styles": styles,
+                            "primary_period": period, "created_at": "2026-10-28T00:00:00Z"})
+    # Pilot run covering only 2 composers must be filtered out by ledger_labellers.
+    for cid in composers["composer_id"].iloc[:2]:
+        entries.append({"composer_id": cid, "backend": "codex", "model": "gpt-6.1-sol", "effort": "medium",
+                        "condition": "grounded", "prompt_version": "style-v2", "styles": ["baroque"],
+                        "primary_period": "baroque", "created_at": "2026-10-28T00:00:00Z"})
+    ledger_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+    monkeypatch.setattr(gs, "LEDGER_PATH", ledger_path)
+
+    sheet = pd.read_csv(gold / "composers_sheet.tsv", **read)
+    sheet.loc[:3, ["wikidata_same_person", "styles", "primary_period", "style_source"]] = [
+        "yes", "romantic|national_folk", "romantic", "Grove"]
+    sheet.loc[4:5, ["wikidata_same_person", "styles", "primary_period", "style_source"]] = [
+        "yes", "romantic", "romantic", "https://en.wikipedia.org/wiki/Example"]
+    sheet.to_csv(gold / "composers_sheet.tsv", sep="\t", index=False)
+
+    reports = {}
+    for dump_id in ("r020", "r021"):
+        md_path, json_path = tmp_path / f"{dump_id}.md", tmp_path / f"{dump_id}.json"
+        reports[dump_id] = gs.run_score(argparse.Namespace(
+            dump=dump_id, gold_dir=str(gold), out=str(md_path), json=str(json_path),
+            annotator=None, compare=None, pool=False,
+        ))
+        loaded = json.loads(json_path.read_text(encoding="utf-8"))
+        ss = loaded["composers"]["style_sources"]
+        for rule in ("LLM 2 of 3 (grounded)", "LLM 3 of 3 (grounded)", "LLM 1 of 3 (grounded)"):
+            assert rule in ss and ss[rule]["composers"] == 6
+            assert rule in ss["by_style_source"]["non_wikipedia"]
+            assert rule in ss["by_style_source"]["wikipedia"]
+        assert "gpt-6.1-sol medium · grounded · style-v2" not in ss
+        assert ss["style_source_counts"] == {"non_wikipedia": 4, "wikipedia": 2, "unspecified": 0}
+        # 2 of 3 gives {romantic, national_folk} & period romantic -> exact match on first 4 non-wiki rows!
+        nw = ss["by_style_source"]["non_wikipedia"]["LLM 2 of 3 (grounded)"]
+        assert nw["precision_error"]["errors"] == 0 and nw["recall_error"]["errors"] == 0
+        assert nw["period_error"]["eligible"] == 4 and nw["period_error"]["errors"] == 0
+        md = md_path.read_text(encoding="utf-8")
+        assert "| LLM 2 of 3 (grounded) |" in md and "| LLM 3 of 3 (grounded) |" in md and "| LLM 1 of 3 (grounded) |" in md
+        assert "#### Non-Wikipedia style sources (4 composers" in md
+        assert "#### Wikipedia-cited style sources (2 composers" in md
+    assert reports["r020"]["composers"]["style_sources"] == reports["r021"]["composers"]["style_sources"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is needed for gold_form.html JS tests")
+def test_gold_form_preserves_unknown_remote_rows_and_guards_drops():
+    template = gs.FORM_TEMPLATE.read_text(encoding="utf-8")
+    # Extract parseTsv, tsvFor, SHEET_COLS, FIELDS and checkSafePut from the form template and exercise them in Node.
+    def grab(start_marker, end_marker):
+        a = template.index(start_marker)
+        b = template.index(end_marker, a)
+        return template[a:b]
+
+    snippet = "\n".join([
+        grab("const FIELDS =", "const FAMILIES ="),
+        grab("function parseTsv(", "function renderExport("),
+        grab("function checkSafePut(", "async function load("),
+    ])
+    code = f"""
+        import assert from 'node:assert/strict';
+        const S = {{ data: {{ composers: [
+          {{ item: 'C002', composer_id: 'Q2', name: 'Two', wikipedia_url: '', wikidata_url: '', imslp_url: '', gnd_id: '', viaf_id: '' }},
+        ] }} }};
+        const val = () => ({{}});
+        const remote = {{}};
+        {snippet}
+        const cols = [...SHEET_COLS.c, ...FIELDS.c];
+        const hdr = cols.join('\\t');
+        const makeRow = (m) => cols.map(c => m[c] ?? '').join('\\t');
+        const r1 = makeRow({{ item: 'C001', composer_id: 'Q1', name: 'One', wikidata_same_person: 'no', notes: '"says ""keep"" before"' }});
+        const r2 = makeRow({{ item: 'C002', composer_id: 'Q2', name: 'Two', gnd_id: '11850553X', notes: 'trailing ' }});
+        const r3 = makeRow({{ item: 'C003', composer_id: 'Q3', name: 'Three', wikidata_same_person: 'yes', notes: '"line1\\nline2\\tcol"' }});
+        // Remote with CRLF, trailing blank line, out-of-band gnd_id, trailing space, and quoted multiline/tab cell.
+        const rawRemote = [hdr, r1, r2, r3, ''].join('\\r\\n') + '\\r\\n';
+        const parsed = parseTsv(rawRemote);
+        assert.equal(parsed.rows.length, 3);
+        assert.equal(parsed.rows[2].cells[cols.indexOf('notes')], 'line1\\nline2\\tcol');
+        remote['composers_sheet.tsv'] = parsed;
+        // Zero edits (with loaded row matching remote): output equals parsed.canonical byte-for-byte (0 spurious PUTs).
+        const loaded = {{ C002: {{ item: 'C002', notes: 'trailing ' }} }};
+        assert.equal(tsvFor('composers', 'answers', loaded, parsed), parsed.canonical);
+        // Edit known row C002: C001 and C003 stay verbatim; C002 keeps out-of-band remote gnd_id and re-quotes notes.
+        const edited = tsvFor('composers', 'answers', {{ C002: {{ wikidata_same_person: 'yes', notes: 'says "hi"' }} }}, parsed);
+        assert.equal(checkSafePut('composers_sheet.tsv', edited), '');
+        const editedParsed = parseTsv(edited);
+        assert.equal(editedParsed.rows.length, 3);
+        assert.equal(editedParsed.rows[0].raw, r1);
+        assert.equal(editedParsed.rows[2].raw, r3);
+        assert.equal(editedParsed.rows[1].cells[cols.indexOf('gnd_id')], '11850553X');
+        assert.equal(editedParsed.rows[1].cells[cols.indexOf('wikidata_same_person')], 'yes');
+        assert.equal(editedParsed.rows[1].cells[cols.indexOf('notes')], 'says "hi"');
+        assert.ok(editedParsed.rows[1].raw.includes('\"says \"\"hi\"\"\"'));
+        // Expanding tab (knows C002 and new C004): keeps remote order and appends C004.
+        S.data.composers.push({{ item: 'C004', composer_id: 'Q4', name: 'Four', wikipedia_url: '', wikidata_url: '', imslp_url: '', gnd_id: '', viaf_id: '' }});
+        const expanded = tsvFor('composers', 'answers', loaded, parsed);
+        assert.equal(checkSafePut('composers_sheet.tsv', expanded), '');
+        assert.equal(parseTsv(expanded).rows.length, 4);
+        // Guard rejects truncated TSV dropping remote rows.
+        const truncated = tsvFor('composers', 'answers', {{}});
+        assert.match(checkSafePut('composers_sheet.tsv', truncated), /drop rows/);
+        // Guard rejects same-row-count replacement that drops a remote item id.
+        const swapped = [hdr, r2, r3, makeRow({{ item: 'C099', composer_id: 'Q99', name: 'New' }})].join('\\n') + '\\n';
+        assert.match(checkSafePut('composers_sheet.tsv', swapped), /drop rows/);
+        // Guard rejects column mismatch.
+        remote['composers_sheet.tsv'] = parseTsv([hdr + '\\textra', r2 + '\\tx'].join('\\n') + '\\n');
+        assert.match(checkSafePut('composers_sheet.tsv', truncated), /different columns/);
+        // Guard rejects PUT before load.
+        delete remote['composers_sheet.tsv'];
+        assert.match(checkSafePut('composers_sheet.tsv', truncated), /finished loading/);
+    """
+    subprocess.run(["node", "--input-type=module", "-e", code], check=True, capture_output=True, text=True)

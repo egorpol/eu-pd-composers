@@ -725,17 +725,74 @@ function renderLock(main, tab, L) {
   main.append(p);
 }
 
+// RFC-4180 quote-aware TSV parser: preserves each logical row's raw text even when a cell holds quotes, tabs or newlines.
+function parseTsv(text) {
+  const norm = text.replace(/\r\n/g, "\n");
+  const records = [];
+  let i = 0, n = norm.length, recStart = 0, cellStart = 0, cells = [], cell = "", inQuotes = false;
+  while (i < n) {
+    const ch = norm[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (norm[i + 1] === '"') { cell += '"'; i += 2; continue; }
+        inQuotes = false; i++; continue;
+      }
+      cell += ch; i++; continue;
+    }
+    if (ch === '"' && i === cellStart) { inQuotes = true; i++; continue; }
+    if (ch === "\t") { cells.push(cell); cell = ""; cellStart = ++i; continue; }
+    if (ch === "\n") {
+      cells.push(cell);
+      const raw = norm.slice(recStart, i);
+      if (raw) records.push({ raw, cells });
+      cells = []; cell = ""; recStart = cellStart = ++i; continue;
+    }
+    cell += ch; i++;
+  }
+  if (recStart < n) {
+    cells.push(cell);
+    const raw = norm.slice(recStart);
+    if (raw) records.push({ raw, cells });
+  }
+  if (!records.length) return { header: "", head: [], rows: [], canonical: "" };
+  const head = records[0].cells;
+  const itemCol = head.indexOf("item");
+  const rows = records.slice(1).map(({ raw, cells: c }) => ({ item: itemCol >= 0 ? (c[itemCol] ?? "") : "", raw, cells: c }));
+  const canonical = [records[0].raw, ...rows.map(r => r.raw)].join("\n") + "\n";
+  return { header: records[0].raw, head, rows, canonical };
+}
 // rows: the answers a push sends, by item; without it, what this tab shows.
-function tsvFor(src, coll, rows) {
+// remote: parsed remote TSV whose unknown and unchanged rows are kept verbatim in their original order.
+function tsvFor(src, coll, rows, remote) {
   const kind = src.startsWith("composers") ? "c" : "w";
-  const cols = [...SHEET_COLS[kind], ...FIELDS[kind]];
+  const metaCols = SHEET_COLS[kind], fieldCols = FIELDS[kind], cols = [...metaCols, ...fieldCols];
   // A cell holding a quote is quoted as pandas writes it, so a note opening with an unclosed quote can't swallow
   // the rows after it when the sheet is read back.
   const clean = s => { const t = String(s ?? "").replace(/[\t\r\n]+/g, " ").trim(); return t.includes('"') ? '"' + t.replace(/"/g, '""') + '"' : t; };
-  const lines = [cols.join("\t")];
-  for (const it of S.data[src]) {
+  const rowLine = (it, rem) => {
     const v = rows ? rows[it.item] || {} : val(coll, it.item);
-    lines.push(cols.map(c => clean(c in it ? it[c] : v[c])).join("\t"));
+    const meta = rem && rem.cells.length >= metaCols.length ? rem.cells : null;
+    return cols.map((c, j) => clean(j < metaCols.length ? (meta ? meta[j] : it[c]) : v[c])).join("\t");
+  };
+  const header = cols.join("\t");
+  const lines = [header];
+  if (remote && remote.rows.length) {
+    const sameCols = remote.header === header;
+    const byId = new Map(S.data[src].map(it => [it.item, it]));
+    const seen = new Set();
+    for (const r of remote.rows) {
+      const it = byId.get(r.item);
+      if (it && !seen.has(r.item)) {
+        seen.add(r.item);
+        const v = rows ? rows[it.item] || {} : val(coll, it.item);
+        const unchanged = sameCols && r.cells.length === cols.length &&
+          fieldCols.every((f, k) => (v[f] ?? "") === (r.cells[metaCols.length + k] ?? ""));
+        lines.push(unchanged ? r.raw : rowLine(it, sameCols ? r : null));
+      } else lines.push(r.raw);
+    }
+    for (const it of S.data[src]) if (!seen.has(it.item)) lines.push(rowLine(it));
+  } else {
+    for (const it of S.data[src]) lines.push(rowLine(it));
   }
   return lines.join("\n") + "\n";
 }
@@ -863,7 +920,10 @@ function githubSync(gh, db) {
   const api = "https://api.github.com/repos/" + gh.repo + "/contents/" + gh.dir + "/";
   const headers = { Authorization: "Bearer " + key, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
   const sheets = SHEETS.filter(([src]) => S.data[src].length);
-  const sha = {}, sent = {};
+  // Only track and clear dirty markers for items this tab actually owns and serializes.
+  const knownKeys = new Set(sheets.flatMap(([src, coll]) => S.data[src].map(it => coll + "/" + it.item)));
+  const ownDirtyNow = () => Object.fromEntries(Object.entries(dirtyNow()).filter(([k]) => knownKeys.has(k)));
+  const sha = {}, sent = {}, remote = {};
   let timer = null, busy = false, again = false, loaded = false, wait = 0;
   const time = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const b64 = text => {
@@ -884,27 +944,43 @@ function githubSync(gh, db) {
     if (!res.ok) throw res;
     sha[file] = (await res.json()).content.sha;
   }
+  function checkSafePut(file, text) {
+    const rem = remote[file];
+    if (!rem) return "the repository sheet hasn't finished loading";
+    const out = parseTsv(text);
+    if (rem.header && out.header !== rem.header) return "the repository sheet has different columns";
+    const outItems = new Set(out.rows.map(r => r.item).filter(Boolean));
+    if (rem.rows.some(r => r.item && !outItems.has(r.item)) || out.rows.length < rem.rows.length) {
+      return "it would drop rows from the repository";
+    }
+    return "";
+  }
   async function load() {
     for (const [src, coll, file] of sheets) {
       const text = await get(file);
-      const fields = FIELDS[src.startsWith("composers") ? "c" : "w"];
+      const parsed = parseTsv(text);
+      const kind = src.startsWith("composers") ? "c" : "w";
+      const fields = FIELDS[kind];
+      const expectedHead = [...SHEET_COLS[kind], ...fields].join("\t");
       const known = new Set(S.data[src].map(it => it.item));
-      const cell = c => /^".*"$/.test(c) ? c.slice(1, -1).replace(/""/g, '"') : c;
-      const [head, ...rows] = text.split(/\r?\n/).filter(Boolean).map(l => l.split("\t").map(cell));
-      await locked(() => {
-        const have = db.all(coll);
-        for (const r of rows) {
-          const row = Object.fromEntries(head.map((h, i) => [h, r[i] ?? ""]));
-          if (!known.has(row.item)) continue;
-          if (store.get(dk + coll + "/" + row.item)) continue;
-          const body = { item: row.item };
-          for (const f of fields) body[f] = row[f] ?? "";
-          if (fields.some(f => body[f])) have[row.item] = body;
-          else delete have[row.item];
-        }
-        db.replace(coll, have);
-      });
-      sent[file] = text;
+      // Don't overwrite shared localStorage if this tab's schema doesn't match the repository sheet.
+      if (!parsed.header || parsed.header === expectedHead) {
+        await locked(() => {
+          const have = db.all(coll);
+          for (const r of parsed.rows) {
+            const row = Object.fromEntries(parsed.head.map((h, i) => [h, r.cells[i] ?? ""]));
+            if (!known.has(row.item)) continue;
+            if (store.get(dk + coll + "/" + row.item)) continue;
+            const body = { item: row.item };
+            for (const f of fields) body[f] = row[f] ?? "";
+            if (fields.some(f => body[f])) have[row.item] = body;
+            else delete have[row.item];
+          }
+          db.replace(coll, have);
+        });
+      }
+      remote[file] = parsed;
+      sent[file] = parsed.canonical;
     }
     loaded = true;
   }
@@ -939,7 +1015,7 @@ function githubSync(gh, db) {
       for (const [id, v] of Object.entries(S.local[coll])) m[id] = { ...(m[id] || {}), ...v };
       return [coll, m];
     }));
-    const snap = dirtyNow();
+    const snap = ownDirtyNow();
     let rows = stored();
     const ids = Object.keys(snap).map(k => k.slice(k.indexOf("/") + 1));
     const message = gh.annotator + ": " + (ids.length ? ids.slice(0, 8).join(", ") + (ids.length > 8 ? " and " + (ids.length - 8) + " more" : "") : "answers");
@@ -948,9 +1024,20 @@ function githubSync(gh, db) {
       let retried = false;
       for (;;) {
         let conflict = false;
+        const pending = [];
         for (const [src, coll, file] of sheets) {
-          const text = tsvFor(src, coll, rows[coll]);
+          const text = tsvFor(src, coll, rows[coll], remote[file]);
           if (text === sent[file]) continue;
+          const unsafe = checkSafePut(file, text);
+          if (unsafe) {
+            dead = true;
+            conn("Not saving to GitHub", true);
+            banner("This page is out of date and stopped saving to GitHub because " + unsafe + ". Reload the page before continuing; your answers are safe in this browser.");
+            return;
+          }
+          pending.push([file, text]);
+        }
+        for (const [file, text] of pending) {
           conn("Saving to GitHub…");
           try { await put(file, text, message, keepalive); }
           catch (res) {
@@ -960,6 +1047,7 @@ function githubSync(gh, db) {
             break;
           }
           sent[file] = text;
+          remote[file] = parseTsv(text);
         }
         if (!conflict) break;
         retried = true;
@@ -990,7 +1078,7 @@ function githubSync(gh, db) {
     if (document.visibilityState === "hidden") {
       // An edit still waiting for its flush goes in this push too (push sends this tab's unflushed edits).
       const unsaved = sheets.some(([, coll]) => Object.keys(S.local[coll]).length);
-      if (loaded && (unsaved || Object.keys(dirtyNow()).length) && wait === 0) push(true);
+      if (loaded && (unsaved || Object.keys(ownDirtyNow()).length) && wait === 0) push(true);
     } else if (!dead) { loaded = false; schedule(0); }
   });
   schedule(0);

@@ -32,6 +32,7 @@ import json
 import math
 import re
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -41,13 +42,14 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from apply_llm_styles import POLICY_CONDITION, POLICY_LABELLERS, POLICY_PROMPT_VERSION  # noqa: E402
 from common import DATA_DIR, REPO_ROOT, TOOL_VERSION, dump_meta_path, dump_tsv_path, pipe_split  # noqa: E402
 from force_family import FORCE_FAMILIES  # noqa: E402
 from llm_style_pass import cache_get_readonly  # noqa: E402
 from rights_basis import BASIS_LABELS, rights_basis  # noqa: E402
 from style_agreement import (  # noqa: E402
     LEDGER_PATH, cohens_kappa, dominant_imslp_period, jaccard, krippendorff_alpha, load_ledger, masi_distance,
-    wikidata_styles,
+    vote, wikidata_styles,
 )
 from style_vocab import ERA_SLUGS, STYLE_SLUG_SET, STYLE_VOCAB  # noqa: E402
 from wikidata_enrich import STYLE_QID_TO_TAG, _claim_entity_ids  # noqa: E402
@@ -868,19 +870,59 @@ def broad_romantic_remap(composers: pd.DataFrame) -> dict[str, set[str]] | None:
     return out
 
 
-def ledger_labellers(dump_ids: set[str], path: Path = LEDGER_PATH) -> dict[str, dict[str, dict[str, Any]]]:
+def ledger_labellers(dump_ids: set[str], path: Path | None = None) -> dict[str, dict[str, dict[str, Any]]]:
     """Latest ledger decision per labeller ("model effort · condition · prompt") and composer, for the
     labellers that cover at least half of the dump (pilot-only runs are left out)."""
     out: dict[str, dict[str, dict[str, Any]]] = {}
-    for row in sorted(load_ledger(path), key=lambda r: str(r.get("created_at", ""))):
+    for row in sorted(load_ledger(LEDGER_PATH if path is None else path), key=lambda r: str(r.get("created_at", ""))):
         model = " ".join(x for x in (row["model"], row.get("effort") or "") if x)
         out.setdefault(f"{model} · {row['condition']} · {row['prompt_version']}", {})[row["composer_id"]] = row
     return {name: labels for name, labels in sorted(out.items()) if len(dump_ids & set(labels)) >= len(dump_ids) / 2}
 
 
+# Viewer's 3-model grounded policy labellers, in POLICY_LABELLERS order, and its voting rules.
+GROUNDED_POLICY_LABELLERS = tuple(
+    f"{' '.join(x for x in (model, effort) if x)} · {POLICY_CONDITION} · {POLICY_PROMPT_VERSION}"
+    for _, model, effort, _, _ in POLICY_LABELLERS
+)
+VOTE_RULES = (
+    ("LLM 2 of 3 (grounded)", 2),
+    ("LLM 3 of 3 (grounded)", 3),
+    ("LLM 1 of 3 (grounded)", 1),
+)
+# Matches Wikipedia URLs/names (including accented Wikipédia), bare "wiki", and language-wiki codes
+# (enwiki, dewiki, simplewiki, en-wiki, de-wiki...) without matching /wiki/ paths on IMSLP/Wikidata,
+# ChoralWiki, "IMSLP wiki", or "non-wiki".
+WIKIPEDIA_SOURCE = re.compile(
+    r"wikip[eé]dia|^\s*wiki\s*$|\b(?:[a-z]{2,3}|simple)wiki\b"
+    r"|\b(?:en|de|fr|it|es|pt|nl|ru|pl|cs|sv|da|fi|hu|ja|zh|uk|simple)[-_]wiki\b",
+    re.IGNORECASE,
+)
+
+
+def classify_style_source(source: Any) -> str:
+    """Classify an annotator's `style_source` note as 'wikipedia', 'non_wikipedia', or 'unspecified'."""
+    if source is None or (isinstance(source, float) and math.isnan(source)):
+        return "unspecified"
+    text = str(source).strip()
+    if not text:
+        return "unspecified"
+    return "wikipedia" if WIKIPEDIA_SOURCE.search(text) else "non_wikipedia"
+
+
+def _voted_period(present: list[dict[str, Any]], k: int, n_models: int) -> str:
+    """Primary period receiving at least k votes when k is a strict majority (so at most one era can win)."""
+    if 2 * k <= n_models:
+        return ""
+    counts = Counter(p for g in present if (p := g.get("primary_period")) in ERA_SLUGS)
+    winners = [p for p, c in counts.items() if c >= k]
+    return winners[0] if len(winners) == 1 else ""
+
+
 def style_sources(rows: pd.DataFrame, labellers: dict[str, dict[str, dict[str, Any]]],
                   imslp_periods: dict[str, set[str]],
-                  wikidata_remap: dict[str, set[str]] | None = None) -> dict[str, Any]:
+                  wikidata_remap: dict[str, set[str]] | None = None,
+                  vote_models: tuple[str, ...] = GROUNDED_POLICY_LABELLERS) -> dict[str, Any]:
     """Each style source against the annotator's answers.
 
     Tag precision (source tags the annotator also gave) and recall (annotator tags within the source's
@@ -888,6 +930,8 @@ def style_sources(rows: pd.DataFrame, labellers: dict[str, dict[str, dict[str, A
     abstains or has no consensus gives no tags. Composers the annotator marked `unknown` are left out of
     the tag measures. Period agreement compares primary periods where both name one. With
     `wikidata_remap` (from `broad_romantic_remap`), Wikidata is scored a second time with those tags.
+    When all three grounded policy labellers are in `labellers`, adds the viewer's 2/3/1-of-3 voting rules.
+    Also records Wikipedia vs non-Wikipedia `style_source` counts and domain-weighted subset scores.
     """
     rows = rows[rows["styles"] != ""]
     human = [style_set(v) for v in rows["styles"]]
@@ -897,9 +941,17 @@ def style_sources(rows: pd.DataFrame, labellers: dict[str, dict[str, dict[str, A
                 for t, src in zip(rows["dump_style_tags"], rows["dump_style_tags_src"])]
     sources: dict[str, tuple[set[str], list[set[str] | None], list[str]]] = {
         "LLM consensus (dump)": (STYLE_SLUG_SET, [pipe(v) for v in rows["dump_llm_style_tags"]],
-                                 [str(v or "") for v in rows["dump_llm_style_period"]]),
-        "Wikidata movements (dump)": (WIKIDATA_VOCAB, wikidata, [""] * len(rows)),
+                                 [v if v in ERA_SLUGS else "" for v in rows["dump_llm_style_period"]]),
     }
+    if len(vote_models) == 3 and all(m in labellers for m in vote_models):
+        present_per_row = [[labellers[m][c] for m in vote_models if c in labellers[m]] for c in rows["composer_id"]]
+        for label, k in VOTE_RULES:
+            sources[label] = (
+                STYLE_SLUG_SET,
+                [vote(present, k) for present in present_per_row],
+                [_voted_period(present, k, len(vote_models)) for present in present_per_row],
+            )
+    sources["Wikidata movements (dump)"] = (WIKIDATA_VOCAB, wikidata, [""] * len(rows))
     if wikidata_remap is not None:
         sources["Wikidata, broad Romantic as romantic"] = (
             WIKIDATA_VOCAB | {"romantic"}, [wikidata_remap.get(c, t) for c, t in zip(rows["composer_id"], wikidata)],
@@ -914,25 +966,41 @@ def style_sources(rows: pd.DataFrame, labellers: dict[str, dict[str, dict[str, A
                                              for p in imslp])
     strata = rows[["stratum", "stratum_size"]].reset_index(drop=True)
     known = [bool(h) for h in human]
-    out: dict[str, Any] = {"labelled": sum(known), "unknown": len(rows) - sum(known)}
-    for name, (vocab, tags, source_periods) in sources.items():
-        rated = [k and t is not None for k, t in zip(known, tags)]
+
+    def _score_domain(mask: list[bool] | None = None) -> dict[str, Any]:
+        in_domain = mask if mask is not None else [True] * len(rows)
+        domain_out: dict[str, Any] = {
+            "labelled": sum(d and k for d, k in zip(in_domain, known)),
+            "unknown": sum(d and not k for d, k in zip(in_domain, known)),
+        }
         rate = lambda eligible, error: stratified_rate(strata.assign(eligible=eligible, error=error))
-        entry: dict[str, Any] = {"composers": sum(rated)}
-        if vocab:
-            entry["precision_error"] = rate([len(t) if r else 0 for r, t in zip(rated, tags)],
-                                            [len(t - h) if r else 0 for r, t, h in zip(rated, tags, human)])
-            entry["recall_error"] = rate([len(h & vocab) if r else 0 for r, h in zip(rated, human)],
-                                         [len((h & vocab) - t) if r else 0 for r, t, h in zip(rated, tags, human)])
-            entry["no_shared_tag"] = rate([int(r and bool(t)) for r, t in zip(rated, tags)],
-                                          [int(r and bool(t) and not t & h) for r, t, h in zip(rated, tags, human)])
-            scored = [jaccard(t, h) for r, t, h in zip(rated, tags, human) if r]
-            entry["mean_jaccard"] = sum(scored) / len(scored) if scored else None
-        pairs = [(sp, hp) for sp, hp in zip(source_periods, periods) if sp and hp]
-        both = [int(bool(sp and hp)) for sp, hp in zip(source_periods, periods)]
-        entry["period_error"] = rate(both, [int(b and sp != hp) for b, sp, hp in zip(both, source_periods, periods)])
-        entry["period_kappa"] = cohens_kappa(pairs)
-        out[name] = entry
+        for name, (vocab, tags, source_periods) in sources.items():
+            rated = [d and k and t is not None for d, k, t in zip(in_domain, known, tags)]
+            entry: dict[str, Any] = {"composers": sum(rated)}
+            if vocab:
+                entry["precision_error"] = rate([len(t) if r else 0 for r, t in zip(rated, tags)],
+                                                [len(t - h) if r else 0 for r, t, h in zip(rated, tags, human)])
+                entry["recall_error"] = rate([len(h & vocab) if r else 0 for r, h in zip(rated, human)],
+                                             [len((h & vocab) - t) if r else 0 for r, t, h in zip(rated, tags, human)])
+                entry["no_shared_tag"] = rate([int(r and bool(t)) for r, t in zip(rated, tags)],
+                                              [int(r and bool(t) and not t & h) for r, t, h in zip(rated, tags, human)])
+                scored = [jaccard(t, h) for r, t, h in zip(rated, tags, human) if r]
+                entry["mean_jaccard"] = sum(scored) / len(scored) if scored else None
+            pairs = [(sp, hp) for d, sp, hp in zip(in_domain, source_periods, periods) if d and sp and hp]
+            both = [int(bool(d and sp and hp)) for d, sp, hp in zip(in_domain, source_periods, periods)]
+            entry["period_error"] = rate(both, [int(b and sp != hp) for b, sp, hp in zip(both, source_periods, periods)])
+            entry["period_kappa"] = cohens_kappa(pairs)
+            domain_out[name] = entry
+        return domain_out
+
+    out = _score_domain()
+    raw_sources = rows["style_source"].tolist() if "style_source" in rows.columns else [""] * len(rows)
+    buckets = [classify_style_source(s) if k else None for s, k in zip(raw_sources, known)]
+    counts = {b: sum(x == b for x in buckets) for b in ("non_wikipedia", "wikipedia", "unspecified")}
+    out["style_source_counts"] = counts
+    out["by_style_source"] = {
+        b: _score_domain([x == b for x in buckets]) for b in ("non_wikipedia", "wikipedia") if counts[b]
+    }
     return out
 
 
@@ -1028,16 +1096,11 @@ def _flip(m: dict[str, Any] | None) -> str:
     return _fmt_rate(1 - m["weighted_rate"], (1 - hi, 1 - lo))
 
 
-def _style_table(result: dict[str, Any]) -> list[str]:
-    lines = [f"### Style sources against the annotator ({result['labelled']} composers labelled, "
-             f"{result['unknown']} marked unknown)", "",
-             "Population estimates with 95% intervals. Precision: the source's tags the annotator also gave. "
-             "Recall: the annotator's tags (within the source's vocabulary) the source gave. No consensus or "
-             "abstaining counts as no tags.", "",
-             "| Source | Composers | Tag precision | Tag recall | Shares a tag | Mean Jaccard | Period agreement | "
+def _style_rows_table(result: dict[str, Any]) -> list[str]:
+    lines = ["| Source | Composers | Tag precision | Tag recall | Shares a tag | Mean Jaccard | Period agreement | "
              "Period κ |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
     for name, e in result.items():
-        if not isinstance(e, dict):
+        if not isinstance(e, dict) or "composers" not in e:
             continue
         jac = "—" if e.get("mean_jaccard") is None else f"{e['mean_jaccard']:.2f}"
         kappa = "—" if e["period_kappa"] is None else f"{e['period_kappa']:.2f}"
@@ -1045,6 +1108,38 @@ def _style_table(result: dict[str, Any]) -> list[str]:
                      f"{_flip(e.get('recall_error'))} | {_flip(e.get('no_shared_tag'))} | {jac} | "
                      f"{_flip(e['period_error'])} | {kappa} |")
     return [*lines, ""]
+
+
+def _style_table(result: dict[str, Any]) -> list[str]:
+    lines = [f"### Style sources against the annotator ({result['labelled']} composers labelled, "
+             f"{result['unknown']} marked unknown)", "",
+             "Population estimates with 95% intervals. Precision: the source's tags the annotator also gave. "
+             "Recall: the annotator's tags (within the source's vocabulary) the source gave. No consensus or "
+             "abstaining counts as no tags.", ""]
+    counts = result.get("style_source_counts") or {}
+    non_wiki, wiki, unspec = counts.get("non_wikipedia", 0), counts.get("wikipedia", 0), counts.get("unspecified", 0)
+    extra = f", {unspec} unspecified" if unspec else ""
+    if wiki and not non_wiki:
+        tail = " The Wikipedia-cited subset is broken out below." if unspec else ""
+        lines += [f"**Note on independence:** {wiki} of {result['labelled']} labelled composers cite Wikipedia in "
+                  f"`style_source` (0 non-Wikipedia{extra}). Grounded LLM runs also read the English Wikipedia lead, "
+                  f"so these scores are not independent of the grounded runs.{tail}", ""]
+    elif wiki and non_wiki:
+        lines += [f"Annotator `style_source`: {non_wiki} non-Wikipedia, {wiki} Wikipedia{extra}. Grounded LLM runs "
+                  "read the English Wikipedia lead, so Wikipedia-sourced answers are not independent of them; "
+                  "both subsets are broken out below.", ""]
+    elif non_wiki:
+        lines += [f"Annotator `style_source`: {non_wiki} non-Wikipedia, 0 Wikipedia{extra}.", ""]
+    lines += _style_rows_table(result)
+    by_src = result.get("by_style_source") or {}
+    if wiki and (non_wiki or unspec):
+        if "non_wikipedia" in by_src:
+            lines += [f"#### Non-Wikipedia style sources ({by_src['non_wikipedia']['labelled']} composers, "
+                      "independent of grounded LLM runs)", "", *_style_rows_table(by_src["non_wikipedia"])]
+        if "wikipedia" in by_src:
+            lines += [f"#### Wikipedia-cited style sources ({by_src['wikipedia']['labelled']} composers, "
+                      "not independent of grounded LLM runs)", "", *_style_rows_table(by_src["wikipedia"])]
+    return lines
 
 
 def to_markdown(report: dict[str, Any]) -> str:
