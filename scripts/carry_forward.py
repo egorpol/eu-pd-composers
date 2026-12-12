@@ -11,10 +11,10 @@ from typing import Any
 import pandas as pd
 
 import common
+from imslp import GENINFO_COLUMNS
 from remap_force import dump_year_from_meta, rollup_composers
 
 log = logging.getLogger("carry_forward")
-GENINFO_COLUMNS = ("instrumentation_raw", "piece_style_raw", "composition_year")
 WORK_KEY = ("composer_id", "imslp_pageid")
 
 
@@ -31,17 +31,22 @@ def _index(df: pd.DataFrame, keys: tuple[str, ...]) -> dict[tuple[str, ...], dic
 
 def carry_forward(
     composers: pd.DataFrame, works: pd.DataFrame,
-    base_composers: pd.DataFrame, base_works: pd.DataFrame,
+    base_composers: pd.DataFrame, base_works: pd.DataFrame, *, preserve_schema: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     out_c, out_w = composers.copy(), works.copy()
     prev_w = _index(base_works, WORK_KEY)
     prev_c = _index(base_composers, ("composer_id",))
     new_w = _index(works, WORK_KEY)
     new_c = _index(composers, ("composer_id",))
-    counts = {"force_family": 0, **{col: 0 for col in GENINFO_COLUMNS}}
-    for col in GENINFO_COLUMNS:
-        if col in base_works and col not in out_w:
-            out_w[col] = ""
+    geninfo_columns = [col for col in GENINFO_COLUMNS
+                       if col in base_works and (col in out_w or not preserve_schema)]
+    counts = {"force_family": 0, **dict.fromkeys(geninfo_columns, 0)}
+    for col in geninfo_columns:
+        if col not in out_w:
+            if col == "catalogue_number" and "composition_year" in out_w:
+                out_w.insert(out_w.columns.get_loc("composition_year") + 1, col, "")
+            else:
+                out_w[col] = ""
 
     for idx, row in works.iterrows():
         prior = prev_w.get(tuple(row[k] for k in WORK_KEY))
@@ -57,7 +62,7 @@ def carry_forward(
                 for col in ("force_family", "force_family_src"):
                     out_w.at[idx, col] = prior.get(col, "")
                 counts["force_family"] += 1
-        for col in GENINFO_COLUMNS:
+        for col in geninfo_columns:
             if not row.get(col, "") and prior.get(col, ""):
                 out_w.at[idx, col] = prior[col]
                 counts[col] += 1
@@ -66,7 +71,7 @@ def carry_forward(
     lost_c = [key for key in prev_c if key not in new_c]
     lost_decisions = {
         "force_family": [list(k) for k in lost_w if _force_decision(prev_w[k])],
-        **{col: [list(k) for k in lost_w if prev_w[k].get(col, "")] for col in GENINFO_COLUMNS},
+        **{col: [list(k) for k in lost_w if prev_w[k].get(col, "")] for col in geninfo_columns},
     }
     report = {
         "carried_forward": counts,
@@ -84,6 +89,7 @@ def run(args: argparse.Namespace) -> None:
     composers, works, report = carry_forward(
         read("composers", args.from_dump), read("works", args.from_dump),
         read("composers", args.base), read("works", args.base),
+        preserve_schema=getattr(args, "preserve_schema", False),
     )
     for rule, count in report["carried_forward"].items():
         print(f"{rule}: carried={count}, lost={report['lost_decision_counts'][rule]}")
@@ -119,6 +125,7 @@ def main() -> None:
     parser.add_argument("--base", required=True)
     parser.add_argument("--to", required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--preserve-schema", action="store_true")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     run(parser.parse_args())
 

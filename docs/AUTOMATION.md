@@ -23,7 +23,7 @@ That command copies the base revision into a staging directory (`.pipeline-*`, k
 6. `refetch_authorities.py` + `remap_authorities.py`: `gnd_id` / `viaf_id` from Wikidata, a lobid name search for composers without a Wikidata GND id, and the GND death-year check (lobid.org, ≤ 4 requests/s, about 450 requests);
 7. `refetch_composer_pages.py` + `remap_imslp_matches.py`: IMSLP identity check;
 8. `refetch_work_files.py` + `remap_work_evidence.py`: work-level IMSLP style, publication, rights categories and librettists, plus `has_files` and `imslp_file_hosts` from the files each work page links (about 600 more IMSLP requests);
-9. `refetch_work_wikitext.py` + `remap_open_licences.py` collect and derive open-licence evidence;
+9. `refetch_work_wikitext.py` + `remap_open_licences.py` collect and derive open-licence evidence, followed by `remap_geninfo.py` (offline General Information parse from the same cached work wikitext: `instrumentation_raw`, `piece_style_raw`, `composition_year`, `catalogue_number`, plus non-`imslp_tags` force upgrades);
 10. `apply_llm_styles.py`: replays the committed LLM style ledger into the `llm_style_*` columns (no model calls);
 11. release gates in staging, then promotion of **only the final stage** as one new revision, the viewer export, and the gates again against the real `data/`.
 

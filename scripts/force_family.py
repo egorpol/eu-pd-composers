@@ -51,8 +51,26 @@ GENRE_FORMS = (
 # IMSLP "Quartets" holds any work for four players; only these forces make a string quartet.
 _STRING_QUARTET_FORCE = "For 2 violins, viola, cello"
 
-# Higher index = higher priority when several signals fire.
-_PRIORITY = {name: i for i, name in enumerate(FORCE_FAMILIES)}
+# Higher scores win among otherwise comparable signals.
+_PRIORITY = {
+    "pedagogical": 0,
+    "piano_solo": 1,
+    "piano_ensemble": 2,
+    "organ": 3,
+    "keyboard_other": 4,
+    "solo_instrument": 5,
+    "guitar": 6,
+    "chamber": 7,
+    "orchestral": 8,
+    "concerto": 9,
+    "wind_band": 10,
+    "solo_voice": 11,
+    "choral": 12,
+    "electronic": 13,
+    "film_media": 14,
+    "stage_ballet": 15,
+    "stage_opera": 16,
+}
 
 
 def _strip_arr(token: str) -> str:
@@ -198,6 +216,18 @@ def force_family_from_for_category(token: str) -> Optional[str]:
 # Ensemble-size labels only decide when no explicit instrumentation does
 # ('For 2 players' must not turn a 'For violin, piano' sonata into chamber).
 _WEAK_CHAMBER_TOKENS = {"Quartets", "Quintets", "Trios", "Duets", "Sextets", "Septets", "Octets"}
+_WEAK_FORM_FAMILIES = {
+    "Etudes": "pedagogical",
+    "Studies": "pedagogical",
+    "Methods": "pedagogical",
+    "Exercises": "pedagogical",
+    "Symphonic poems": "orchestral",
+    "Requiems": "choral",
+    "Motets": "choral",
+    "Mélodies": "solo_voice",
+    "Chansons": "solo_voice",
+    "Arias": "solo_voice",
+}
 
 
 def force_family_from_categories(genre_cell: str) -> tuple[str, str]:
@@ -233,16 +263,16 @@ def force_family_from_categories(genre_cell: str) -> tuple[str, str]:
             hits.append("concerto")
         if t in {"Symphonies", "Overtures"}:
             hits.append("orchestral")
-        if t in {"Songs", "Lieder", "Mélodies", "Chansons", "Arias"}:
+        if t in {"Songs", "Lieder"}:
             hits.append("solo_voice")
-        if t in {"Masses", "Requiems", "Cantatas", "Oratorios", "Motets"}:
+        if t in {"Masses", "Cantatas", "Oratorios"}:
             hits.append("choral")
         if t in _WEAK_CHAMBER_TOKENS:
             weak_hits.append("chamber")
+        if t in _WEAK_FORM_FAMILIES:
+            weak_hits.append(_WEAK_FORM_FAMILIES[t])
         if any(x in low for x in ("electronic", "tape", "electro")):
             hits.append("electronic")
-        if t in {"Etudes", "Studies", "Methods", "Exercises"}:
-            hits.append("pedagogical")
         if any(x in low for x in ("film", "incidental", "radio")):
             hits.append("film_media")
 
@@ -252,13 +282,13 @@ def force_family_from_categories(genre_cell: str) -> tuple[str, str]:
         return "other", "categories_unmapped"
 
     # Prefer more specific families (higher priority index among hits).
-    best = max(hits, key=lambda h: _PRIORITY.get(h, -1))
-    # Tie-break: stage / vocal beat concerto; original orchestra beats piano reductions.
-    if "stage_opera" in hits:
-        best = "stage_opera"
-    elif "stage_ballet" in hits:
-        best = "stage_ballet"
-    elif "choral" in hits and ("solo_voice" in hits or "concerto" in hits or "orchestral" in hits):
+    best = max(hits, key=_PRIORITY.__getitem__)
+    # Stage and media genres (stage_opera > stage_ballet > film_media) sit above
+    # instrumentation/vocal families including electronic (e.g. an electronic film score is film_media).
+    if best in {"stage_opera", "stage_ballet", "film_media"}:
+        return best, "imslp_tags"
+    # Vocal works beat concerto; original orchestra beats piano reductions.
+    if "choral" in hits and ("solo_voice" in hits or "concerto" in hits or "orchestral" in hits):
         best = "choral"
     elif "solo_voice" in hits and "concerto" in hits:
         best = "solo_voice"
@@ -268,8 +298,6 @@ def force_family_from_categories(genre_cell: str) -> tuple[str, str]:
         best = "orchestral"
     elif "piano_ensemble" in hits:
         best = "piano_ensemble"
-    elif "choral" in hits and "solo_voice" in hits:
-        best = "choral"
     return best, "imslp_tags"
 
 
@@ -454,10 +482,10 @@ def map_force_family_with_geninfo(
     current_src: str = "",
     recompute: bool = False,
 ) -> tuple[str, str]:
-    """Prefer imslp_tags; then geninfo; never downgrade strong tags.
+    """Prefer IMSLP tags, mapped GenInfo instrumentation, then title.
 
-    When recompute=True, ignore current_family/src and re-derive from categories
-    (then geninfo, then title) — used after classifier rule fixes.
+    When recompute=True, re-evaluate stored tags and GenInfo decisions.
+    Keep usable prior fills when the available evidence is weak.
     """
     if (
         not recompute
@@ -470,16 +498,14 @@ def map_force_family_with_geninfo(
     if cat_family not in {"unclassified", "other"} and cat_src == "imslp_tags":
         return cat_family, cat_src
 
-    if instrumentation:
-        g_family, g_src = force_family_from_instrumentation(instrumentation)
-        if g_family not in {"unclassified"}:
-            return g_family, g_src
+    g_family, g_src = force_family_from_instrumentation(instrumentation)
+    if g_family not in {"unclassified", "other"}:
+        return g_family, g_src
 
     if (
         not recompute
-        and current_family
-        and current_src in {"imslp_geninfo"}
-        and current_family != "unclassified"
+        and current_src == "imslp_geninfo"
+        and current_family not in {"", "unclassified", "other"}
     ):
         return current_family, current_src
 
@@ -487,12 +513,27 @@ def map_force_family_with_geninfo(
     if mapped_family not in {"unclassified", "other"}:
         return mapped_family, mapped_src
 
-    # Preserve LLM/geninfo fills when categories stay weak after a rule recompute.
-    if current_family and current_family not in {"unclassified"}:
-        if current_src.startswith("llm") or current_src == "imslp_geninfo":
-            return current_family, current_src
+    keep_prior = current_src.startswith("llm") or current_src == "imslp_geninfo"
+    if keep_prior and current_family not in {"", "unclassified", "other"}:
+        return current_family, current_src
+
+    # Keep the provenance of an existing decision when inference also yields only "other".
+    if current_family == "other" and (current_src.startswith("llm") or current_src == "imslp_geninfo"):
+        return current_family, current_src
+    if g_family == "other":
+        return g_family, g_src
 
     return mapped_family, mapped_src
+
+
+_SYMPHONY_NOUN = re.compile(
+    r"\b(?:symphony|symphonies|symphonie|symphonien|symphoniette|symphonietta)\b"
+    r"(?!\s+orchestra\b)"
+)
+_OVERTURE_TONE_POEM = re.compile(
+    r"\b(?:overture|tone poem|symphonic poem|po[èëe]me symphonique|"
+    r"symphonische[sr]? (?:dichtung|tongedicht))\b"
+)
 
 
 def map_genre_form(genre_cell: str, title: str = "") -> str:
@@ -505,7 +546,7 @@ def map_genre_form(genre_cell: str, title: str = "") -> str:
         return "ballet"
     if "Concertos" in tokens or re.search(r"\bconcerto\b", blob):
         return "concerto"
-    if "Symphonies" in tokens or re.search(r"\bsymphon", blob):
+    if "Symphonies" in tokens or any(_SYMPHONY_NOUN.search(t.lower()) for t in (*tokens, title or "")):
         return "symphony"
     if "Sonatas" in tokens or re.search(r"\bsonata\b", blob):
         return "sonata"
@@ -513,7 +554,7 @@ def map_genre_form(genre_cell: str, title: str = "") -> str:
         return "suite"
     if "Variations" in tokens or re.search(r"\bvariations?\b", blob):
         return "variations"
-    if "Etudes" in tokens or re.search(r"\b(etude|étude)\b", blob):
+    if tokens & {"Etudes", "Studies"} or re.search(r"\b(etude|étude)\b", blob):
         return "etude"
     if ("Preludes" in tokens or "Fugues" in tokens) or re.search(
         r"\b(prelude|fugue)\b", blob
@@ -533,7 +574,7 @@ def map_genre_form(genre_cell: str, title: str = "") -> str:
         r"\b(cantata|oratorio)\b", blob
     ):
         return "oratorio_cantata"
-    if "Overtures" in tokens or re.search(r"\b(overture|tone poem)\b", blob):
+    if tokens & {"Overtures", "Symphonic poems"} or _OVERTURE_TONE_POEM.search(blob):
         return "overture_tone_poem"
     # Songs before arrangement: a song with arranged files is still a song.
     if any(x in tokens for x in {"Songs", "Lieder"}) or re.search(r"\bsong cycle\b", blob):

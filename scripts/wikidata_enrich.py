@@ -166,9 +166,18 @@ def resolve_qids_for_titles(
     return out
 
 
+_CLAIM_RANK_ORDER = {"preferred": 0, "normal": 1, "deprecated": 2}
+
+
+def _ranked_claims(claims: dict, pid: str) -> list[dict]:
+    return sorted(claims.get(pid, []), key=lambda claim: _CLAIM_RANK_ORDER.get(claim.get("rank"), 1))
+
+
 def _claim_entity_ids(claims: dict, pid: str) -> list[str]:
     ids: list[str] = []
-    for claim in claims.get(pid, []):
+    for claim in _ranked_claims(claims, pid):
+        if claim.get("rank") == "deprecated":
+            continue
         snak = claim.get("mainsnak", {})
         if snak.get("snaktype") != "value":
             continue
@@ -379,6 +388,18 @@ def fetch_entities(
     return out
 
 
+def iso_code_from_entity(ent: dict) -> Optional[str]:
+    """Pick a P297 code by rank, including deprecated codes for historical states."""
+    for claim in _ranked_claims(ent.get("claims", {}), "P297"):
+        snak = claim.get("mainsnak", {})
+        if snak.get("snaktype") != "value":
+            continue
+        value = snak.get("datavalue", {}).get("value")
+        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z]{2}", value):
+            return value.upper()
+    return None
+
+
 def iso_codes_for_countries(
     country_qids: list[str],
     session: requests.Session,
@@ -387,22 +408,7 @@ def iso_codes_for_countries(
 ) -> dict[str, Optional[str]]:
     """Map country QIDs → ISO 3166-1 alpha-2 via P297 (None if unavailable)."""
     entities = fetch_entities(country_qids, session, use_cache=use_cache)
-    out: dict[str, Optional[str]] = {}
-    for qid in country_qids:
-        ent = entities.get(qid, {})
-        codes = _claim_entity_ids(ent.get("claims", {}), "P297")
-        # P297 stores strings, not entities — handle both.
-        iso = None
-        for claim in ent.get("claims", {}).get("P297", []):
-            snak = claim.get("mainsnak", {})
-            if snak.get("snaktype") != "value":
-                continue
-            val = snak.get("datavalue", {}).get("value")
-            if isinstance(val, str) and len(val) == 2:
-                iso = val.upper()
-                break
-        out[qid] = iso
-    return out
+    return {qid: iso_code_from_entity(entities.get(qid, {})) for qid in country_qids}
 
 
 def enrich_from_entity(ent: dict) -> dict[str, Any]:

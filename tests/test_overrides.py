@@ -859,3 +859,24 @@ def test_rekey_is_stale_only_when_both_keys_missing(tmp_path, monkeypatch):
                        override_row("Q999", "name_display", "Missing")])
     with pytest.raises(ValueError, match="not present in dump"):
         overrides.apply_composer_overrides(composers_frame(), works_frame(), ov, pd_year=2026)
+
+
+def test_citizenship_iso_from_cache_preserves_historical_deprecated_and_prefers_active(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "CACHE_DIR", tmp_path)
+    cache_entity("Q33946", {"id": "Q33946", "claims": {"P297": [
+        {"rank": "deprecated", "mainsnak": {"snaktype": "value", "datavalue": {"value": "CS"}}},
+    ]}})
+    cache_entity("Q37024", {"id": "Q37024", "claims": {"P297": [
+        {"rank": "deprecated", "mainsnak": {"snaktype": "value", "datavalue": {"value": "CS"}}},
+        {"rank": "preferred", "mainsnak": {"snaktype": "novalue"}},
+    ]}})
+    cache_entity("Q756617", {"id": "Q756617", "claims": {"P297": [
+        {"rank": "deprecated", "mainsnak": {"snaktype": "value", "datavalue": {"value": "DK"}}},
+    ]}})
+    cache_entity("Q183", {"id": "Q183", "claims": {"P297": [
+        {"rank": "deprecated", "mainsnak": {"snaktype": "value", "datavalue": {"value": "DD"}}},
+        {"rank": "normal", "mainsnak": {"snaktype": "value", "datavalue": {"value": "DE"}}},
+    ]}})
+    iso, skipped = overrides.citizenship_iso_from_cache("Q33946|Q37024|Q756617|Q183")
+    assert iso == "CS|DK|DE"
+    assert skipped == []

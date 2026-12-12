@@ -96,3 +96,18 @@ def test_cli_dry_run_and_refuse_overwrite(tmp_path, monkeypatch):
     assert set(pd.read_csv(tmp_path / "composers_out.tsv", sep="\t").dump_date) == {"out"}
     with pytest.raises(FileExistsError):
         carry.run(args)
+
+
+def test_catalogue_number_carried_and_respects_preserve_schema():
+    c, w, bc, bw = frames()
+    bw["catalogue_number"] = "Op.12"
+    _, out_default, report_default = carry.carry_forward(c, w, bc, bw)
+    assert "catalogue_number" in out_default.columns
+    assert out_default.columns.get_loc("catalogue_number") == out_default.columns.get_loc("composition_year") + 1
+    assert out_default["catalogue_number"].tolist() == ["Op.12"] * 6
+    assert report_default["carried_forward"]["catalogue_number"] == 6
+
+    _, out_preserve, report_preserve = carry.carry_forward(c, w, bc, bw, preserve_schema=True)
+    assert list(out_preserve.columns) == list(w.columns)
+    assert "catalogue_number" not in out_preserve.columns
+    assert "catalogue_number" not in report_preserve["carried_forward"]

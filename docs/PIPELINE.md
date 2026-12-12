@@ -113,7 +113,9 @@ Arrangement `(arr)` category tokens never set force; opera/voice beat concerto; 
 | organ / harpsichord, harmonium, … only | `organ` / `keyboard_other` |
 | 2+ instrumentalists otherwise | `chamber` |
 
-`For N players` and `Quartets`-style labels only decide when no explicit instrumentation category exists. The same stage copies the `For N players` counts into `imslp_n_players` (originals only; IMSLP counts instrumental soloists, not voices).
+`For N players`, `Quartets`-style ensemble labels, and non-stage form categories (`Studies`, `Methods`, `Exercises`, `Symphonic poems`, `Requiems`, `Motets`, `Mélodies`, `Chansons`, `Arias`) only decide `force_family` when no explicit instrumentation or stage/media category exists, while still populating `genre_form` (`etude`, `overture_tone_poem`, `mass_requiem`, etc.). Stage and media categories (`Operas`, `Operettas`, `Musicals`, `Ballets`, `Film scores`, `Incidental music`) take precedence over ensemble and vocal tie-breaks. The same stage copies the `For N players` counts into `imslp_n_players` (originals only; IMSLP counts instrumental soloists, not voices).
+
+Wikidata composer enrichment (`scripts/wikidata_enrich.py`) skips `deprecated` claims on composer statements (`P31`, `P27`, `P106`, `P135`, `P136`, `P800`, `P839`, ordering `preferred` before `normal`), while `P297` country-code lookup (`iso_code_from_entity`) falls back to `deprecated` codes when no active code exists so historical states (`CS`, `DK`, etc.) keep their ISO codes.
 
 Every `force_family` and `genre_form` value maps to Library of Congress vocabularies in [`data/vocab/lc_crosswalk.tsv`](../data/vocab/lc_crosswalk.tsv): LCMPT for medium-based families (piano, orchestra, chorus, electronics), LCGFT for genre and form (Chamber music, Concertos, Sonatas, …), each with a SKOS mapping relation. `scripts/lc_crosswalk.py check` validates coverage offline (also a release gate); `verify` resolves every label against id.loc.gov.
 
@@ -137,7 +139,7 @@ Identity rule (`scripts/imslp_identity.py`): compare dump birth/death years with
 - `pipeline.py refresh --base rPREV`: cold crawl (`build_dump.py`) plus every stage below in a staging dir; promotes **one** new revision whose meta lists the stages; re-exports the viewer; runs `check_release.py --against rPREV`. Used by the monthly workflow ([AUTOMATION.md](AUTOMATION.md)).
 - `pipeline.py derive --from-dump rX --to rY`: the offline stages only (rules or overrides changed). By default it may add work-evidence, open-licence and composer `llm_style_*` columns; `--preserve-schema` fails on any column change. Every output stamps `dump_date` with its revision id when the column exists; `derive` on an already-derived dump reproduces its TSVs modulo `dump_date` when the local cache matches the one that built it: uncached pages and entities keep their prior cells, but a stale cache entry overwrites them.
 - `refresh` first runs `refetch_override_entities.py` (preflight: override re-key targets into the cache), then `build_dump.py`.
-- Stage order: `remap_force` → `carry_forward` (earlier LLM force / GenInfo decisions, joined on composer + IMSLP page id; never over a category-derived label) → `remap_composers` → `apply_overrides` → (`refetch_authorities`) `remap_authorities` → (`refetch_composer_pages`) `remap_imslp_matches` → (`refetch_work_files`) `remap_work_evidence` → (`refetch_work_wikitext`) `remap_open_licences` → `apply_llm_styles`. The `refetch_*` steps run on `refresh` only.
+- Stage order: `remap_force` → `carry_forward` (earlier LLM force / GenInfo decisions, joined on composer + IMSLP page id; never over a category-derived label) → `remap_composers` → `apply_overrides` → (`refetch_authorities`) `remap_authorities` → (`refetch_composer_pages`) `remap_imslp_matches` → (`refetch_work_files`) `remap_work_evidence` → (`refetch_work_wikitext`) `remap_open_licences` → `remap_geninfo` (offline `{{#fte:imslppage}}` General Information parse from cached work wikitext: `instrumentation_raw`, `piece_style_raw`, `composition_year`, `catalogue_number`, upgrading non-`imslp_tags` force labels without clobbering prior fills with `"other"`) → `apply_llm_styles`. The `refetch_*` steps run on `refresh` only.
 - `apply_llm_styles` reads the committed ledger after composer re-keys, selects grounded `style-v2` rows from the three pinned labellers, writes the two-model consensus, every model's style and period votes, provenance, and retires legacy `llm*` composer tags. The meta records policy, ledger SHA-256 and counts. Carry-forward retains no LLM composer styles; replay is their only source. See [ledger policy](../data/llm_ledger/README.md).
 - `diff_dumps.py rPREV rNEXT --out diff.md --summary-json summary.json` writes the review report (PD flips, identity changes, works added or removed, label transitions, schema changes).
 - `check_release.py --against rPREV` fails if composers change by more than 3%, works drop by more than 5%, a column disappears, or coverage falls by more than five percentage points for `has_files`, authority IDs, `imslp_open_licences`, `imslp_style`, or `llm_style_tags` where comparable. These coverage checks catch missing file, licence, authority, and style enrichments.
@@ -171,10 +173,12 @@ python scripts/remap_composers.py --from-dump r009 --to r010
 python scripts/refetch_work_files.py --dump r015
 python scripts/remap_work_evidence.py --from-dump r015 --to r016
 
-# Work-page wikitext into cache (network, resumable), then open-licence columns
-# from score-block licences + data/overrides/open_catalogues.tsv → next revision
+# Work-page wikitext into cache (network, resumable), then open-licence and
+# General Information columns (instrumentation_raw, piece_style_raw,
+# composition_year, catalogue_number) from the same cache
 python scripts/refetch_work_wikitext.py --dump r020
 python scripts/remap_open_licences.py --from-dump r020 --to r021
+python scripts/remap_geninfo.py --from-dump r021 --to r022
 
 # Replay committed grounded style consensus (offline; no model calls)
 python scripts/apply_llm_styles.py --from-dump r014 --to r015

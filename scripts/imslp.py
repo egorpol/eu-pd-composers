@@ -545,38 +545,88 @@ def work_has_files(
     return has
 
 
-_GENINFO_FIELDS = (
-    "Instrumentation",
-    "Piece Style",
-    "Year/Date of Composition",
-    "Opus/Catalogue Number",
-    "Work Title",
+GENINFO_FIELDS = {
+    "instrumentation_raw": "Instrumentation",
+    "piece_style_raw": "Piece Style",
+    "composition_year": "Year/Date of Composition",
+    "catalogue_number": "Opus/Catalogue Number",
+}
+GENINFO_COLUMNS = tuple(GENINFO_FIELDS)
+_GENINFO_FIELDS = {"Work Title", *GENINFO_FIELDS.values()}
+_OPAQUE_WIKITEXT = re.compile(
+    r"<(?:score|nowiki)\b[^>]*/>|<(score|nowiki)\b[^>]*>.*?</\1\s*>|<!--.*?-->", re.I | re.S,
 )
+_WORK_TEMPLATE = re.compile(r"\{\{\s*#fte:imslppage(?=\s|\||\}\})", re.I)
+_TEMPLATE_DELIMITERS = re.compile(r"\{\{|\}\}|\[\[|\]\]|\|")
+_INNER_TEMPLATE = re.compile(r"\{\{([^{}]*)\}\}")
+_GENINFO_SYMBOLS = {"en": "–", "em": "—", "flat": "♭", "sharp": "♯", "natural": "♮"}
+
+
+def _geninfo_template_text(match: re.Match[str]) -> str:
+    name, *args = (part.strip() for part in match[1].split("|"))
+    name = name.lower()
+    if name in _GENINFO_SYMBOLS:
+        return _GENINFO_SYMBOLS[name]
+    if name == "version" and args and args[0]:
+        return f"Version {args[0]}"
+    if name in {"k", "key"} and args:
+        return args[0]
+    if name in {"linkcomps", "linkcomp"} and len(args) >= 3 and args[2]:
+        return args[2]
+    if name in {"linkname", "linkcomps", "linkcomp"}:
+        return " ".join(args[:2])
+    return ""
+
+
+def _clean_geninfo(raw: str) -> str:
+    while _INNER_TEMPLATE.search(raw):
+        raw = _INNER_TEMPLATE.sub(_geninfo_template_text, raw)
+    raw = re.sub(r"\[\[([^|\]]*\|)?([^\]]+)\]\]", r"\2", raw)
+    raw = re.sub(r"<br\s*/?\s*>", " ", raw, flags=re.I)
+    raw = re.sub(r"<[^>]+>", "", raw)
+    return " ".join(raw.split())
 
 
 def parse_imslppage_geninfo(wikitext: str) -> dict[str, str]:
     """Extract General Information fields from {{#fte:imslppage …}} wikitext."""
-    out: dict[str, str] = {}
     if not wikitext:
-        return out
-    for field in _GENINFO_FIELDS:
-        # Match |Field=value up to next pipe-at-line-start or template end.
-        m = re.search(
-            rf"\|{re.escape(field)}=(.*?)(?=\n\||\n" + r"\}\}" + r"|\Z)",
-            wikitext,
-            flags=re.S,
-        )
-        if not m:
-            continue
-        raw = m.group(1).strip()
-        # Drop nested templates / wiki links lightly.
-        raw = re.sub(r"\{\{[^}]*\}\}", "", raw)
-        raw = re.sub(r"\[\[([^|\]]*\|)?([^\]]+)\]\]", r"\2", raw)
-        raw = re.sub(r"<[^>]+>", "", raw)
-        raw = re.sub(r"\s+", " ", raw).strip()
-        if raw:
-            out[field] = raw
-    return out
+        return {}
+    # Incipits, literal text and comments may contain unmatched braces or pipes.
+    masked = _OPAQUE_WIKITEXT.sub(" ", wikitext)
+    start = _WORK_TEMPLATE.search(masked)
+    if start is None:
+        return {}
+
+    fields: dict[str, str] = {}
+
+    def record(segment: str) -> None:
+        field, sep, value = segment.partition("=")
+        field = field.strip()
+        if sep and field in _GENINFO_FIELDS and field not in fields:
+            # Duplicate blank parameters should not erase a populated field.
+            if cleaned := _clean_geninfo(value):
+                fields[field] = cleaned
+
+    template_depth, link_depth = 0, 0
+    param_start = start.end()
+    for match in _TEMPLATE_DELIMITERS.finditer(masked, param_start):
+        token = match[0]
+        if template_depth == 0 and link_depth == 0 and token in {"|", "}}"}:
+            record(masked[param_start:match.start()])
+            if token == "}}":
+                return fields
+            param_start = match.end()
+        elif token == "{{":
+            template_depth += 1
+        elif token == "}}" and template_depth:
+            template_depth -= 1
+        elif token == "[[":
+            link_depth += 1
+        elif token == "]]" and link_depth:
+            link_depth -= 1
+    if template_depth == 0 and link_depth == 0:
+        record(masked[param_start:])
+    return fields
 
 
 def fetch_work_geninfo(
@@ -595,10 +645,7 @@ def fetch_work_geninfo(
     payload: dict[str, Any] = {
         "title": title,
         "ok": False,
-        "instrumentation_raw": "",
-        "piece_style_raw": "",
-        "composition_year": "",
-        "catalogue_number": "",
+        **dict.fromkeys(GENINFO_COLUMNS, ""),
         "error": "",
     }
     try:
@@ -620,10 +667,7 @@ def fetch_work_geninfo(
             wikitext = (data.get("parse") or {}).get("wikitext", {}).get("*", "")
             fields = parse_imslppage_geninfo(wikitext)
             payload["ok"] = True
-            payload["instrumentation_raw"] = fields.get("Instrumentation", "")
-            payload["piece_style_raw"] = fields.get("Piece Style", "")
-            payload["composition_year"] = fields.get("Year/Date of Composition", "")
-            payload["catalogue_number"] = fields.get("Opus/Catalogue Number", "")
+            payload.update({col: fields.get(field, "") for col, field in GENINFO_FIELDS.items()})
             payload["fields"] = fields
     except Exception as exc:  # noqa: BLE001
         payload["error"] = str(exc)
@@ -640,25 +684,44 @@ _FORM_ALLOW = {
     "Symphonies",
     "Quartets",
     "Quintets",
+    "Sextets",
+    "Septets",
+    "Octets",
     "Trios",
     "Duets",
     "Concertos",
     "Overtures",
+    "Symphonic poems",
     "Suites",
     "Variations",
     "Preludes",
     "Fugues",
     "Etudes",
+    "Studies",
+    "Methods",
+    "Exercises",
     "Songs",
     "Lieder",
+    "Mélodies",
+    "Chansons",
+    "Arias",
     "Masses",
+    "Requiems",
+    "Motets",
     "Operas",
+    "Operettas",
+    "Musicals",
     "Ballets",
+    "Film scores",
+    "Incidental music",
     "Cantatas",
     "Oratorios",
     "Pieces",
     "Waltzes",
     "Marches",
+    "Mazurkas",
+    "Polonaises",
+    "Dances",
     "Nocturnes",
     "Rondos",
 }

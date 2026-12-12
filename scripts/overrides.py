@@ -12,7 +12,7 @@ import common
 from build_dump import eu_pd_fields
 from common import pipe_join, pipe_split, qa_flags_join
 from remap_force import rollup_composers
-from wikidata_enrich import apply_year_fallbacks, enrich_from_entity
+from wikidata_enrich import apply_year_fallbacks, enrich_from_entity, iso_code_from_entity
 
 OVERRIDE_COLUMNS = (
     "composer_id",
@@ -85,15 +85,7 @@ def citizenship_iso_from_cache(citizenship_qids: str) -> tuple[str, list[str]]:
         if ent is None:
             skipped.append(qid)
             continue
-        iso = None
-        for claim in ent.get("claims", {}).get("P297", []):
-            snak = claim.get("mainsnak", {})
-            if snak.get("snaktype") != "value":
-                continue
-            val = snak.get("datavalue", {}).get("value")
-            if isinstance(val, str) and len(val) == 2:
-                iso = val.upper()
-                break
+        iso = iso_code_from_entity(ent)
         if iso is None:
             skipped.append(qid)
         elif iso not in codes:
