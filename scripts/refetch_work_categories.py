@@ -75,7 +75,10 @@ def main() -> None:
     p.add_argument("--dump", required=True, help="Dump id whose works to fetch (e.g. r008)")
     p.add_argument("--limit", type=int, default=0, help="Fetch at most N uncached pages")
     p.add_argument("--batch-size", type=int, default=50, help="Page ids per API request")
-    p.add_argument("--sleep", type=float, default=1.0, help="Seconds between API requests")
+    p.add_argument(
+        "--sleep", type=float, default=0.0,
+        help="Extra seconds after each response (imslp.org already limited to <= 1 req/s by common.request_json)",
+    )
     p.add_argument("--heartbeat-interval", type=float, default=30.0)
     run(p.parse_args())
 

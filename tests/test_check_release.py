@@ -1,5 +1,6 @@
 """Regression gate thresholds and schema drift."""
 
+import json
 import sys
 
 import pandas as pd
@@ -80,6 +81,104 @@ def test_has_files_coverage_cannot_collapse(filled_after, failed):
     w["has_files"] = ["true"] * filled_after + [""] * (100 - filled_after)
     errors, _ = check_release.check_regressions(c, w, pc, pw)
     assert bool(errors) == failed
+
+
+@pytest.mark.parametrize("stem,field,value,error", [
+    ("works", "imslp_open_licences", "CC-BY-4.0|unparsed", "invalid imslp_open_licences"),
+    ("works", "imslp_open_scope", "score", "invalid imslp_open_scope"),
+    ("works", "imslp_open_scope", "", "imslp_open_scope and imslp_open_licences disagree"),
+    ("works", "imslp_open_licences", "", "imslp_open_scope and imslp_open_licences disagree"),
+    ("works", "imslp_open_licences", "", "imslp_open_formats without imslp_open_licences"),
+    ("works", "imslp_open_scope", "composition", "imslp_open_scope=composition"),
+    ("composers", "open_catalogue_url", "", "open_catalogue_licence without open_catalogue_url"),
+    ("composers", "open_catalogue_url", "ftp://example.org", "open_catalogue_url must start with"),
+    ("composers", "open_catalogue_licence", "CC-BY-4.0|unparsed", "invalid open_catalogue_licence"),
+])
+def test_open_licence_gates(stem, field, value, error):
+    c, w = frames(1, 1)
+    c["open_catalogue_url"] = "https://example.org"
+    c["open_catalogue_licence"] = "CC-BY-NC-3.0"
+    w["imslp_open_scope"] = "edition"
+    w["imslp_open_licences"] = "CC-BY-4.0"
+    w["imslp_open_formats"] = "pdf"
+    assert check_release.check_data_quality(c, w, {})[0] == []
+    {"composers": c, "works": w}[stem][field] = value
+    errors, _ = check_release.check_data_quality(c, w, {})
+    assert any(error in given for given in errors)
+
+
+@pytest.mark.parametrize("index,wrong", [(0, "0"), (1, "1"), (1, "0.5"), (2, ""), (2, "-1")])
+def test_years_until_pd_arithmetic(index, wrong):
+    c, w = frames(3, 0)
+    c["death_year"] = ["", "1955", "1958"]
+    c["eu_pd_year"] = ["", "2026", "2029"]
+    c["eu_pd_status"] = ["unknown_death", "pd", "not_pd"]
+    c["years_until_eu_pd"] = ["", "0", "2"]
+    meta = {"pd_reference_year": 2027, "created_at_utc": "2028-01-02"}
+    assert check_release.check_data_quality(c, w, meta)[0] == []
+    c.loc[index, "years_until_eu_pd"] = wrong
+    assert check_release.check_data_quality(c, w, meta)[0] == [
+        "years_until_eu_pd inconsistent with death_year and dump year: 1",
+    ]
+
+
+@pytest.mark.parametrize("cohort_size,stale,expected", [(9, 3, False), (10, 2, False), (10, 3, True)])
+def test_pd_day_lag_is_a_warning(cohort_size, stale, expected):
+    c, w = frames(2, cohort_size + 1)
+    c["eu_pd_year"] = ["2027", "2026"]
+    w.loc[cohort_size, "composer_id"] = "Q1"
+    w["imslp_copyright_flags"] = ["wima|nonpd_eu"] * stale + [""] * (cohort_size - stale) + ["nonpd_eu"]
+    errors, warnings = check_release.check_data_quality(c, w, {"created_at_utc": "2027-01-02"})
+    assert not errors
+    assert bool(warnings) == expected
+    if expected:
+        assert "newly-PD cohort (eu_pd_year=2027): 3/10 works (30.0%)" in warnings[0]
+
+
+@pytest.mark.parametrize("stem,column", [("works", "imslp_open_licences"), ("works", "imslp_style"),
+                                         ("composers", "llm_style_tags")])
+@pytest.mark.parametrize("filled_after,failed", [(95, False), (94, True)])
+def test_licence_and_style_coverage_cannot_collapse(stem, column, filled_after, failed):
+    c, w = frames()
+    pc, pw = frames()
+    {"composers": pc, "works": pw}[stem][column] = "present"
+    {"composers": c, "works": w}[stem][column] = ["present"] * filled_after + [""] * (100 - filled_after)
+    errors, _ = check_release.check_regressions(c, w, pc, pw)
+    assert bool(errors) == failed
+    if failed:
+        assert errors == [f"{stem} with {column} fell from 100.0% to 94.0%"]
+
+
+def test_viewer_manifest_gates(tmp_path, monkeypatch):
+    monkeypatch.setattr(common, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(common, "CACHE_DIR", tmp_path / "cache")
+    c, w = frames(2, 1)
+    c["works_count_total"] = ["1", "0"]
+    common.write_tsv_dump(c, "composers", "test")
+    common.write_tsv_dump(w, "works", "test")
+    counts = {"composers": 2, "works": 1}
+    common.write_dump_meta("test", {"row_counts": counts, "pd_reference_year": 2027})
+    (tmp_path / "works_by_composer.json").write_text(json.dumps({"Q0": [{}]}))
+    (tmp_path / "composers.json").write_text(json.dumps([{"id": "Q0"}, {"id": "Q1"}]))
+
+    manifest = {"dump_id": "test", "counts": counts}
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    assert check_release.check("test", tmp_path)[0] == []
+    counts["composers_with_works"] = 1
+    manifest["pd_reference_year"] = 2027
+    manifest_path.write_text(json.dumps(manifest))
+    assert check_release.check("test", tmp_path)[0] == []
+
+    counts["composers_with_works"] = 2
+    manifest["pd_reference_year"] = 2026
+    manifest_path.write_text(json.dumps(manifest))
+    (tmp_path / "composers.json").write_text(json.dumps([{"id": "Q0"}, {"id": "Q2"}]))
+    assert check_release.check("test", tmp_path)[0] == [
+        "viewer composers.json composer IDs mismatch",
+        "manifest counts.composers_with_works mismatch",
+        "manifest pd_reference_year mismatch",
+    ]
 
 
 def test_authority_id_formats():

@@ -39,6 +39,93 @@ def _cats(*names):
     return [{"ns": 14, "title": f"Category:{n}"} for n in names]
 
 
+def _found(titles):
+    return {"query": {"pages": {
+        str(i): {"pageid": i, "title": title} for i, title in enumerate(titles, 1)
+    }}}
+
+
+@pytest.mark.parametrize("size,batches", [(60, [50, 10]), (120, [50, 50, 20])])
+def test_category_existence_batches_and_legacy_cache_keys(size, batches):
+    titles = [f"Category:Composer {i}" for i in range(size)]
+    categories = [title.replace(" ", "_") for title in titles]
+    session = FakeSession([_found(titles[i : i + 50]) for i in range(0, size, 50)])
+    result = imslp.check_categories_exist(categories + categories[:2], session)
+    assert list(result) == categories
+    assert all(result.values())
+    assert [len(call["titles"].split("|")) for call in session.calls] == batches
+    assert all("redirects" not in call for call in session.calls)
+    assert common.cache_get("imslp_cat_exists", categories[0]) == {"exists": True}
+    assert imslp.check_categories_exist(categories, FakeSession([])) == result
+
+
+def test_category_existence_normalized_missing_invalid_and_pipe_safety():
+    valid = [f"Category:Composer {i}" for i in range(46)]
+    titles = ["Category:lower case", "Category:Missing", "Category:Invalid", "Category:Zero", *valid]
+    payload = _found(["Category:Lower case", *valid])
+    payload["query"]["normalized"] = [{"from": titles[0], "to": "Category:Lower case"}]
+    payload["query"]["pages"].update({
+        "-1": {"title": titles[1], "pageid": -1, "missing": ""},
+        "-2": {"title": titles[2], "pageid": 999, "invalid": ""},
+        "0": {"title": titles[3], "pageid": "0"},
+    })
+    session = FakeSession([payload])
+    unsafe = valid[0].replace(" ", "|")
+    # This title shares a sanitized cache filename with a valid one.
+    assert not imslp.category_exists(unsafe, session)
+    assert session.calls == []
+    assert imslp.check_categories_exist(
+        ["lower_case", "Category:lower_case", unsafe, " ", *titles[1:]], session,
+    ) == {
+        "lower_case": True, "Category:lower_case": True, unsafe: False, " ": False,
+        **dict.fromkeys(titles[1:4], False), **dict.fromkeys(valid, True),
+    }
+    assert session.calls == [{"action": "query", "titles": "|".join(titles), "format": "json"}]
+    cached = FakeSession([])
+    assert imslp.check_categories_exist([unsafe, valid[0]], cached) == {unsafe: False, valid[0]: True}
+    assert common.cache_get(imslp.CAT_EXISTS_NAMESPACE, "Category:Missing") == {"exists": False}
+
+
+def test_category_existence_error_does_not_cache_batch():
+    session = FakeSession([_found(["Category:A"]), {"error": {"code": "internal"}}])
+    with pytest.raises(RuntimeError, match="IMSLP API error"):
+        imslp.check_categories_exist(["A", "B"], session, batch_size=1)
+    assert common.cache_get(imslp.CAT_EXISTS_NAMESPACE, "A") == {"exists": True}
+    assert common.cache_get(imslp.CAT_EXISTS_NAMESPACE, "B") is None
+
+
+def test_single_title_mock_and_match_with_prechecked_results():
+    session = FakeSession([{"query": {"pages": {"1": {"pageid": "1"}}}}])
+    category = "Category:Last,_First"
+    common.cache_set(imslp.CAT_EXISTS_NAMESPACE, category, {"exists": False})
+    assert imslp.category_exists(category, session, use_cache=False)
+    assert not imslp.category_exists(category, session)
+    assert imslp.candidate_imslp_category("First Last", "Linked, Name") == "Category:Linked,_Name"
+    match = imslp.match_imslp(display_name="First Last", p839_category=None, session=session,
+                              exists_map={category: True})
+    assert match["imslp_category"] == category
+    assert match["imslp_match_status"] == "unverified_heuristic"
+    missing = imslp.match_imslp(display_name="First Last", p839_category="Linked, Name", session=session,
+                                exists_map={"Category:Linked,_Name": False})
+    assert missing == {"imslp_category": "Category:Linked,_Name", "imslp_url": "",
+                       "imslp_match_status": "not_found", "imslp_match_method": "wikidata_p839"}
+    assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize("script", ["composer_pages", "work_categories", "work_files", "work_wikitext"])
+@pytest.mark.parametrize("sleep_args,expected", [([], 0.0), (["--sleep", "0.5"], 0.5)])
+def test_refetch_sleep_argument(script, sleep_args, expected, monkeypatch):
+    import importlib
+    import sys
+
+    module = importlib.import_module(f"refetch_{script}")
+    args = []
+    monkeypatch.setattr(module, "run", args.append)
+    monkeypatch.setattr(sys, "argv", [script, "--dump", "test", *sleep_args])
+    module.main()
+    assert args[0].sleep == expected
+
+
 def test_follows_legacy_query_continue_and_merges_pages():
     session = FakeSession(
         [

@@ -17,7 +17,7 @@ python -m http.server 8080 --directory viewer
 
 | File | Role |
 |---|---|
-| `data/manifest.json` | dump_id, facets (incl. IMSLP period vocabulary + force-source tiers), `style_tags_coverage`, pageviews window label, disclaimer |
+| `data/manifest.json` | dump_id, build timestamp, optional `pd_reference_year`, facets (incl. IMSLP period vocabulary + force-source tiers), `style_tags_coverage`, pageviews window label, disclaimer |
 | `data/composers.json` | filterable composer rows (`film` when applicable; missing pageviews are `null`) |
 | `data/works_by_composer.json` | `composer_id` → work list (`st` / `fp` / `cf` when present; `hf: false` when the page links no score or recording; `fh` = file hosts when any file is off IMSLP's main server) |
 
@@ -71,6 +71,14 @@ files, no files on the page (`hf: false`), files on IMSLP's US or life+50
 servers (`fh`), and open-licence score blocks (`ol` / `os` / `of`: licence ids,
 music vs edition, non-PDF formats). Composer detail links an open-score catalogue
 when `ocu` / `ocl` are present.
+
+When the browser's calendar year is later than the dump's PD reference year,
+the viewer shows a notice for composers who have since entered the EU public
+domain under its death-year heuristic. Older manifests use the year of
+`created_at_utc` as the reference. The composer detail shows the PD date, and
+any IMSLP “not PD in EU” badges for that composer carry a muted snapshot label.
+Check the IMSLP work page for its current status. In the r021 snapshot, the
+2027 rollover affects 21 composers, and 360 of their 420 works carry that flag.
 
 **Open licence** is independent of EU public domain: *music under an open licence*
 matches a composer with an open catalogue or ≥1 work with scope `composition`;

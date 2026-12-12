@@ -44,7 +44,14 @@ from common import (  # noqa: E402
 from cohort import cohort_exclusion_reason  # noqa: E402
 from heartbeat import Heartbeat  # noqa: E402
 from force_family import map_work_row  # noqa: E402
-from imslp import match_imslp, works_rows_for_composer  # noqa: E402
+from imslp import (  # noqa: E402
+    candidate_imslp_category,
+    check_categories_exist,
+    fetch_page_categories,
+    list_category_works,
+    match_imslp,
+    works_rows_for_composer,
+)
 from wikidata_enrich import (  # noqa: E402
     apply_year_fallbacks,
     enrich_from_entity,
@@ -318,19 +325,14 @@ def build(args: argparse.Namespace) -> None:
         pageviews = [float("nan")] * len(raw_df)
         log.info("Skipping pageviews (--no-pageviews)")
 
-    # --- Build composer rows + IMSLP works ---
+    # --- Enrich and fold composer rows ---
     composer_rows: list[dict[str, Any]] = []
-    work_rows: list[dict[str, Any]] = []
     seen_composer_ids: dict[str, int] = {}  # composer_id → index in composer_rows
-    imslp_fetched: set[tuple[str, str]] = set()  # (qid_or_id, category)
+    first_sightings: list[tuple[str, str | None]] = []
 
-    log.info(
-        "Enriching rows + IMSLP match%s",
-        " + works" if args.imslp_works else " (works skipped)",
-    )
     raw_records = list(raw_df.to_dict(orient="records"))
     with Heartbeat(
-        name="enrich+imslp", total=len(raw_records), interval_s=args.heartbeat_interval
+        name="enrich", total=len(raw_records), interval_s=args.heartbeat_interval
     ) as hb:
         for i, raw in enumerate(tqdm(raw_records, desc="enrich")):
             name_display = str(raw.get("Name") or "")
@@ -433,56 +435,6 @@ def build(args: argparse.Namespace) -> None:
 
             pd_fields = eu_pd_fields(death_year, dump_year)
 
-            # IMSLP match
-            if args.imslp:
-                match = match_imslp(
-                    display_name=name_display,
-                    p839_category=wd.get("imslp_category_p839"),
-                    session=session,
-                )
-            else:
-                match = {
-                    "imslp_category": "",
-                    "imslp_url": "",
-                    "imslp_match_status": "not_checked",
-                    "imslp_match_method": "",
-                }
-
-            works_count = 0
-            cat = match.get("imslp_category") or ""
-            fetch_key = (composer_id, cat)
-            if (
-                args.imslp
-                and args.imslp_works
-                and match.get("imslp_match_status")
-                in {"matched", "unverified_heuristic"}
-                and cat
-                and fetch_key not in imslp_fetched
-            ):
-                wrows = works_rows_for_composer(
-                    composer_id=composer_id,
-                    category=cat,
-                    session=session,
-                    fetch_categories=args.work_categories,
-                    fetch_has_files=args.work_files,
-                )
-                for wr in wrows:
-                    wr.update(
-                        map_work_row(
-                            wr.get("imslp_genre_categories") or "",
-                            wr.get("title") or "",
-                        )
-                    )
-                work_rows.extend(wrows)
-                works_count = len(wrows)
-                imslp_fetched.add(fetch_key)
-
-            name_sort = (
-                name_sort_from_imslp_category(match.get("imslp_category"))
-                or name_sort_from_imslp_category(wd.get("imslp_category_p839"))
-                or name_sort_from_display(name_display)
-            )
-
             legacy_notable = raw.get("Notable 20th-century works") or ""
             notable_clean = clean_notable_titles(legacy_notable)
 
@@ -492,11 +444,12 @@ def build(args: argparse.Namespace) -> None:
                 pv_out = int(pv)
 
             seen_composer_ids[composer_id] = len(composer_rows)
+            # A later "and_" row may replace the display name but never the match inputs.
+            first_sightings.append((name_display, wd.get("imslp_category_p839")))
             composer_rows.append(
                 {
                     "composer_id": composer_id,
                     "name_display": name_display,
-                    "name_sort": name_sort,
                     "name_aliases": wd.get("name_aliases") or "",
                     "birth_year": birth_year if birth_year is not None else "",
                     "death_year": death_year if death_year is not None else "",
@@ -519,11 +472,11 @@ def build(args: argparse.Namespace) -> None:
                     "style_tags_src": wd.get("style_tags_src") or "",
                     "notable_works": notable_clean,
                     "notable_works_qids": wd.get("notable_works_qids") or "",
-                    "imslp_category": match.get("imslp_category") or "",
-                    "imslp_url": match.get("imslp_url") or "",
-                    "imslp_match_status": match.get("imslp_match_status") or "",
-                    "imslp_match_method": match.get("imslp_match_method") or "",
-                    "imslp_works_count": works_count if args.imslp_works else "",
+                    "imslp_category": "",
+                    "imslp_url": "",
+                    "imslp_match_status": "not_checked",
+                    "imslp_match_method": "",
+                    "imslp_works_count": 0 if args.imslp_works else "",
                     "pageviews_enwiki": pv_out,
                     "pageviews_window": pageviews_window if args.pageviews else "",
                     "schema_version": SCHEMA_VERSION,
@@ -533,6 +486,73 @@ def build(args: argparse.Namespace) -> None:
                 }
             )
             hb.tick()
+
+    # --- Match IMSLP composer categories in batches ---
+    use_cache = not args.no_cache
+    exists_map: dict[str, bool] = {}
+    if args.imslp:
+        candidates = [candidate_imslp_category(name, p839) for name, p839 in first_sightings]
+        with Heartbeat(name="imslp category checks", total=len(candidates),
+                       interval_s=args.heartbeat_interval) as hb:
+            exists_map = check_categories_exist(candidates, session, use_cache=use_cache)
+            hb.tick(len(candidates))
+    for row, (name, p839) in zip(composer_rows, first_sightings):
+        if args.imslp:
+            row.update(match_imslp(
+                display_name=name, p839_category=p839, session=session,
+                exists_map=exists_map, use_cache=use_cache,
+            ))
+        row["name_sort"] = (
+            name_sort_from_imslp_category(row["imslp_category"])
+            or name_sort_from_imslp_category(p839)
+            or name_sort_from_display(name)
+        )
+
+    # --- List works, fetch categories across all composers, then assemble rows ---
+    work_rows: list[dict[str, Any]] = []
+    if args.imslp and args.imslp_works:
+        matches = [row for row in composer_rows
+                   if row["imslp_match_status"] in {"matched", "unverified_heuristic"}
+                   and row["imslp_category"]]
+        members_by_match: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        with Heartbeat(name="imslp category members", total=len(matches),
+                       interval_s=args.heartbeat_interval) as hb:
+            for row in matches:
+                key = (row["composer_id"], row["imslp_category"])
+                if key not in members_by_match:
+                    members_by_match[key] = list_category_works(key[1], session, use_cache=use_cache)
+                hb.tick()
+
+        cats_map: dict[int, dict[str, Any]] = {}
+        if args.work_categories:
+            pageids = list(dict.fromkeys(
+                int(m["pageid"]) for members in members_by_match.values()
+                for m in members if m.get("pageid") is not None
+            ))
+            batch_size = 50
+            chunk_size = batch_size * 10
+            with Heartbeat(name="imslp work categories", total=len(pageids),
+                           interval_s=args.heartbeat_interval) as hb:
+                for start in range(0, len(pageids), chunk_size):
+                    part = pageids[start : start + chunk_size]
+                    cats_map.update(fetch_page_categories(
+                        part, session, batch_size=batch_size, use_cache=use_cache,
+                    ))
+                    hb.tick(len(part))
+
+        with Heartbeat(name="imslp work rows", total=len(members_by_match),
+                       interval_s=args.heartbeat_interval) as hb:
+            for (composer_id, cat), members in members_by_match.items():
+                wrows = works_rows_for_composer(
+                    composer_id=composer_id, category=cat, session=session,
+                    fetch_categories=args.work_categories, fetch_has_files=args.work_files,
+                    members=members, cats_map=cats_map, use_cache=use_cache,
+                )
+                for wr in wrows:
+                    wr.update(map_work_row(wr["imslp_genre_categories"], wr["title"]))
+                work_rows.extend(wrows)
+                composer_rows[seen_composer_ids[composer_id]]["imslp_works_count"] = len(wrows)
+                hb.tick()
 
     composers_df = pd.DataFrame(composer_rows).reindex(columns=COMPOSER_COLUMNS)
     if args.pageviews:

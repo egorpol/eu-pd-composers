@@ -49,7 +49,10 @@ def run(args: argparse.Namespace) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dump", required=True)
-    p.add_argument("--sleep", type=float, default=1.0, help="Seconds between API requests")
+    p.add_argument(
+        "--sleep", type=float, default=0.0,
+        help="Extra seconds after each response (imslp.org already limited to <= 1 req/s by common.request_json)",
+    )
     run(p.parse_args())
 
 

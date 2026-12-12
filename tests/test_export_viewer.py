@@ -241,6 +241,25 @@ def test_export_without_evidence_columns(patched_paths):
     assert manifest["pageviews_window_label"] == "2025"
 
 
+@pytest.mark.parametrize("meta,year", [
+    ({"pd_reference_year": 2057, "created_at_utc": "2058-01-01"}, 2057),
+    ({"created_at_utc": "2058-01-01T00:00:00Z"}, 2058),
+    ({"pd_reference_year": 2057.5, "created_at_utc": "2058-01-01"}, 2058),
+    ({"pd_reference_year": True, "created_at_utc": "unknown"}, None),
+    ({}, None),
+])
+def test_export_pd_reference_year(patched_paths, meta, year):
+    data, out = patched_paths
+    _write_dump(data, "test", pd.DataFrame([_base_composer()]), pd.DataFrame([_base_work()]))
+    (data / "dump_meta_test.json").write_text(json.dumps(meta))
+    exporter.export("test", out)
+    manifest = json.loads((out / "manifest.json").read_text())
+    if year is None:
+        assert "pd_reference_year" not in manifest
+    else:
+        assert type(manifest["pd_reference_year"]) is int and manifest["pd_reference_year"] == year
+
+
 def test_pageviews_window_label_helper():
     assert exporter._pageviews_window_label(["2025-01..2025-12"] * 3) == "2025"
     assert exporter._pageviews_window_label([]) == ""

@@ -88,6 +88,28 @@ body {
   border-left: 3px solid var(--warn);
 }
 
+.stale-pd-notice,
+.detail-pd-note {
+  padding: 0.65rem 0.8rem;
+  font-size: 0.82rem;
+  line-height: 1.4;
+  color: var(--ink-soft);
+  background: var(--paper);
+  border-left: 3px solid var(--line);
+}
+
+.stale-pd-notice {
+  margin: 0.65rem 0 0;
+}
+
+.stale-pd-notice:empty {
+  display: none;
+}
+
+.detail-pd-note {
+  margin: 0 0 0.75rem;
+}
+
 .field.search {
   display: flex;
   flex-direction: column;
@@ -769,7 +791,8 @@ tbody tr.empty td {
   vertical-align: middle;
 }
 
-.ev-badge.info {
+.ev-badge.info,
+.ev-badge.stale {
   font-weight: 500;
   color: var(--ink-soft);
   border-color: color-mix(in srgb, var(--ink-soft) 40%, transparent);
