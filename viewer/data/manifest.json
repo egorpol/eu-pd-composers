@@ -3,7 +3,7 @@
   "dump_label": "dump r021 \u00b7 built 2026-10-28",
   "created_at_utc": "2026-10-28T13:56:30.060971+00:00",
   "schema_version": 3,
-  "generated_at_utc": "2026-10-28T13:56:46.310716+00:00",
+  "generated_at_utc": "2026-12-12T23:10:23.332878+00:00",
   "counts": {
     "composers": 3369,
     "works": 29033,
@@ -44,6 +44,25 @@
       "stage_opera",
       "unclassified",
       "wind_band"
+    ],
+    "genre_form": [
+      "arrangement",
+      "ballet",
+      "concerto",
+      "dance",
+      "etude",
+      "mass_requiem",
+      "opera",
+      "oratorio_cantata",
+      "overture_tone_poem",
+      "prelude_fugue",
+      "sonata",
+      "song",
+      "song_cycle",
+      "string_quartet",
+      "suite",
+      "symphony",
+      "variations"
     ],
     "style_tags": [
       "atonal_modernism",
@@ -180,6 +199,22 @@
       "llm_grok",
       "llm_luna_xhigh",
       "title"
+    ],
+    "qa_flags": [
+      "birth_from_list",
+      "birth_imprecise",
+      "birth_rank_conflict",
+      "death_from_list",
+      "death_imprecise",
+      "death_rank_conflict",
+      "gnd_death_conflict",
+      "gnd_from_lobid",
+      "implausible_lifespan",
+      "imslp_dates_conflict",
+      "imslp_p839_wrong",
+      "list_years_conflict",
+      "manual_override",
+      "no_composer_occupation"
     ]
   },
   "style_tags_coverage": {
@@ -224,5 +259,6 @@
     ]
   },
   "disclaimer": "EU public-domain status here is an estimate from the composer's death year only: 70 years after death, counted from 1 January of the following year. It ignores lyricists and librettists, editions, arrangements, posthumous publication rights and national exceptions, such as Spain's longer term for authors who died before 7 December 1987. Not legal advice: check the work itself before you copy, perform or publish it. Composers with no death date on record are marked \u201cdeath unknown\u201d. Linked IMSLP entries are work pages, not a checked list of score files. Force and style tags are research aids and often wrong (incomplete IMSLP or Wikidata data, rules of thumb, or language-model guesses); verify before relying on them.",
-  "pageviews_window_label": "2025-10..2026-09"
+  "pageviews_window_label": "2025-10..2026-09",
+  "pd_reference_year": 2026
 }

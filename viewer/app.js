@@ -69,6 +69,129 @@ const STYLE_LABEL_OVERRIDES = {
   postminimalism: "Post-minimalism",
 };
 
+const GENRE_FORM_LABELS = {
+  arrangement: "Arrangement",
+  ballet: "Ballet",
+  concerto: "Concerto",
+  dance: "Dance",
+  etude: "Etude",
+  mass_requiem: "Mass / requiem",
+  opera: "Opera",
+  oratorio_cantata: "Oratorio / cantata",
+  overture_tone_poem: "Overture / tone poem",
+  prelude_fugue: "Prelude / fugue",
+  sonata: "Sonata",
+  song: "Song",
+  song_cycle: "Song cycle",
+  string_quartet: "String quartet",
+  suite: "Suite",
+  symphony: "Symphony",
+  variations: "Variations",
+};
+
+/** Composer QA flags (matching scripts/common.py QA_FLAG_ORDER) → human label, note, and warning level. */
+export const QA_FLAG_META = {
+  birth_rank_conflict: {
+    label: "Birth year conflict (Wikidata)",
+    note: "Wikidata has competing birth-year claims at the same rank.",
+    warn: false,
+  },
+  death_rank_conflict: {
+    label: "Death year conflict (Wikidata)",
+    note: "Wikidata has competing death-year claims at the same rank — verify EU PD status carefully.",
+    warn: true,
+  },
+  birth_imprecise: {
+    label: "Imprecise birth date",
+    note: "Wikidata birth date is coarser than year precision.",
+    warn: false,
+  },
+  death_imprecise: {
+    label: "Imprecise death date",
+    note: "Wikidata death date is coarser than year precision — verify EU PD status carefully.",
+    warn: true,
+  },
+  implausible_lifespan: {
+    label: "Implausible lifespan",
+    note: "Recorded birth and death years produce an implausible lifespan — verify dates before relying on EU PD status.",
+    warn: true,
+  },
+  death_before_birth: {
+    label: "Death before birth",
+    note: "Recorded death year precedes birth year — verify dates before relying on EU PD status.",
+    warn: true,
+  },
+  not_human: {
+    label: "Not marked human (Wikidata)",
+    note: "Wikidata item lacks an instance-of human statement.",
+    warn: true,
+  },
+  no_composer_occupation: {
+    label: "No composer occupation (Wikidata)",
+    note: "Wikidata item lacks a composer occupation statement.",
+    warn: false,
+  },
+  birth_from_list: {
+    label: "Birth year from Wikipedia list",
+    note: "Birth year fell back to the Wikipedia composer list because Wikidata lacked one.",
+    warn: false,
+  },
+  death_from_list: {
+    label: "Death year from Wikipedia list",
+    note: "Death year fell back to the Wikipedia composer list because Wikidata lacked one.",
+    warn: false,
+  },
+  list_years_conflict: {
+    label: "Wikipedia list vs Wikidata year conflict",
+    note: "Birth or death year on the Wikipedia list disagrees with Wikidata.",
+    warn: false,
+  },
+  imslp_dates_conflict: {
+    label: "IMSLP life-date conflict",
+    note: "IMSLP composer page life dates differ weakly from dump dates — verify identity and dates.",
+    warn: true,
+  },
+  imslp_p839_wrong: {
+    label: "Wikidata IMSLP link rejected",
+    note: "Wikidata's P839 IMSLP link pointed to a different person and was rejected.",
+    warn: true,
+  },
+  imslp_needs_recheck: {
+    label: "IMSLP match needs recheck",
+    note: "IMSLP composer link flagged for manual verification.",
+    warn: false,
+  },
+  gnd_death_conflict: {
+    label: "GND death-year conflict",
+    note: "German National Library (GND) records a different death year — verify EU PD status carefully.",
+    warn: true,
+  },
+  gnd_from_lobid: {
+    label: "GND matched via lobid",
+    note: "GND identifier matched via lobid-gnd name and life-date agreement.",
+    warn: false,
+  },
+  manual_override: {
+    label: "Manual override applied",
+    note: "Hand-reviewed correction applied from data/overrides/overrides.tsv.",
+    warn: false,
+  },
+};
+
+const SEARCH_FOLDS = {
+  ł: "l",
+  ø: "o",
+  đ: "d",
+  ð: "d",
+  ß: "ss",
+  æ: "ae",
+  œ: "oe",
+  ı: "i",
+  þ: "th",
+};
+
+const LIBRETTIST_MAX_SHOWN = 2;
+
 /** Era-first union order for Style facet raw values (IMSLP display names + composer slugs). */
 export const STYLE_CANONICAL_ORDER = [
   "Ancient",
@@ -110,8 +233,8 @@ const DEFAULT_LLM_RULE = "consensus";
 
 // Empty selection on a facet means "no filter" on that axis.
 const FACETS = [
-  { key: "scope", manifest: "scope_class", field: "scope", label: "Scope" },
   { key: "force", manifest: "force_family", field: "forces", label: "Has works for", list: true, work: true },
+  { key: "form", manifest: "genre_form", field: "forms", label: "Genre / form", list: true, work: true },
   { key: "cit", manifest: "citizenship_iso", field: "cit", label: "Citizenship", list: true },
   { key: "style", manifest: null, field: "styles", label: "Style", list: true, humanize: true },
 ];
@@ -134,8 +257,8 @@ const EU_TO_PD = {
 };
 
 const DEFAULTS = {
-  scope: ["classical_core"],
   force: [],
+  form: [],
   cit: [],
   style: [],
   styleSrc: [...DEFAULT_STYLE_SRC],
@@ -158,6 +281,7 @@ const state = {
   composers: [],
   worksByComposer: {},
   styleVocab: [],
+  formVocab: [],
   styleSrcCoverage: { wikidata: 0, imslp: 0, llm: 0 },
   llmRule: DEFAULT_LLM_RULE,
   llmRules: [],
@@ -298,6 +422,26 @@ export function humanizeStyleTag(raw) {
     .filter(Boolean)
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(" ");
+}
+
+/** Human label for a genre_form slug. */
+export function humanizeGenreForm(raw) {
+  if (!raw) return "";
+  if (GENRE_FORM_LABELS[raw]) return GENRE_FORM_LABELS[raw];
+  return String(raw)
+    .split("_")
+    .filter(Boolean)
+    .map((w, i) => (i === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w))
+    .join(" ");
+}
+
+/** Fold accents, combining marks, and non-decomposing Latin letters for ASCII-friendly search. */
+export function foldSearch(s) {
+  return String(s || "")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[łøđðßæœıþ]/g, (ch) => SEARCH_FOLDS[ch] || ch);
 }
 
 /** Map legacy URL facet values into current pd buckets (unknown values dropped). */
@@ -462,10 +606,46 @@ export function workMatchesSource(work, srcMode) {
   return true;
 }
 
-export function workMatchesFilters(work, forceSet, srcMode) {
+export function workMatchesOpenLicence(work, openSel) {
+  if (!openSel || !openSel.size) return true;
+  if (openSel.has("music") && work.os === "composition") return true;
+  if (openSel.has("edition") && work.os === "edition") return true;
+  return false;
+}
+
+export function workMatchesFilters(work, forceSet, srcMode, opts = {}) {
   if (!workMatchesSource(work, srcMode)) return false;
-  if (forceSet.size && !forceSet.has(work.f)) return false;
+  if (forceSet && forceSet.size && !forceSet.has(work.f)) return false;
+  const formSet = opts?.formSet;
+  if (formSet && formSet.size && !formSet.has(work.gf)) return false;
+  const openSel = opts?.openSel;
+  if (openSel && openSel.size && !workMatchesOpenLicence(work, openSel)) return false;
   return true;
+}
+
+/**
+ * Evaluate work-level filters (force, genre/form, label source) aligned with Open licence.
+ * Returns { ok, matched } where `matched` is the composer's IMSLP works passing every active axis.
+ */
+export function composerMatchesWorkAndOpenFilters(
+  composer,
+  works,
+  { forceSet = new Set(), formSet = new Set(), openSel = new Set(), srcMode = "all" } = {}
+) {
+  const list = works || [];
+  const matched = list.filter((w) => workMatchesFilters(w, forceSet, srcMode, { formSet, openSel }));
+  const imslpAxisActive = forceSet.size > 0 || formSet.size > 0 || (srcMode && srcMode !== "all");
+  const openActive = openSel.size > 0;
+  if (!imslpAxisActive && !openActive) {
+    return { ok: true, matched };
+  }
+  if (matched.length > 0) {
+    return { ok: true, matched };
+  }
+  if (!imslpAxisActive && openSel.has("music") && Boolean(composer?.ocu)) {
+    return { ok: true, matched };
+  }
+  return { ok: false, matched };
 }
 
 /** A work's IMSLP page name, the `work=` URL value. */
@@ -499,8 +679,8 @@ export function encodeUrlState(params) {
     if (values && values.length) sp.set(key, values.join(","));
   };
   if (params.q) sp.set("q", params.q);
-  setList("scope", params.scope);
   setList("force", params.force);
+  setList("form", params.form);
   setList("cit", params.cit);
   setList("style", params.style);
   const srcs = params.styleSrc || [];
@@ -538,8 +718,9 @@ export function decodeUrlState(search, allowed) {
 
   const out = { useDefaults: false };
   out.q = sp.has("q") ? sp.get("q") || "" : "";
-  out.scope = list("scope", allowed.scope);
+  // Legacy `scope=` links are ignored now that the near-constant Scope facet has been replaced.
   out.force = list("force", allowed.force);
+  out.form = list("form", allowed.form);
   out.cit = list("cit", allowed.cit);
 
   const styleAllow = allowed.style || null;
@@ -623,6 +804,10 @@ function fillFacet(facet, values, selected) {
     fillStyleFacet(selected);
     return;
   }
+  if (facet.key === "form") {
+    fillFormFacet(selected);
+    return;
+  }
   box.innerHTML = values
     .map(
       (v) => `<label class="opt"><input type="checkbox" name="${facet.key}" value="${escapeHtml(v)}"${
@@ -631,6 +816,35 @@ function fillFacet(facet, values, selected) {
     )
     .join("");
   updateFacetButton(facet);
+}
+
+function formComposerCounts() {
+  const counts = Object.create(null);
+  for (const v of state.formVocab) counts[v] = 0;
+  for (const c of state.composers) {
+    const seen = new Set();
+    for (const w of state.worksByComposer[c.id] || []) {
+      if (w.gf && !seen.has(w.gf)) {
+        seen.add(w.gf);
+        if (w.gf in counts) counts[w.gf] += 1;
+      }
+    }
+  }
+  return counts;
+}
+
+function fillFormFacet(selected) {
+  const counts = formComposerCounts();
+  const sel = selected || selectedValues(el.form);
+  el.form.innerHTML = state.formVocab
+    .map((v) => {
+      const n = counts[v] || 0;
+      return `<label class="opt"><input type="checkbox" name="form" value="${escapeHtml(v)}"${
+        sel.includes(v) ? " checked" : ""
+      } /><span>${escapeHtml(humanizeGenreForm(v))}</span><span class="count">${n.toLocaleString()}</span></label>`;
+    })
+    .join("");
+  updateFacetButton(FACETS.find((f) => f.key === "form"));
 }
 
 function styleCountsForSources(srcSet) {
@@ -750,16 +964,6 @@ function updateOpenButton() {
   );
 }
 
-/** Composer matches the Open licence facet (empty selection = no filter). */
-export function composerMatchesOpenLicence(composer, works, openSel) {
-  if (!openSel || !openSel.size) return true;
-  const hasCatalogue = Boolean(composer.ocu);
-  const scopes = new Set((works || []).map((w) => w.os).filter(Boolean));
-  if (openSel.has("music") && (hasCatalogue || scopes.has("composition"))) return true;
-  if (openSel.has("edition") && scopes.has("edition")) return true;
-  return false;
-}
-
 function setFacet(facet, values) {
   for (const i of el[facet.key].querySelectorAll("input")) i.checked = values.includes(i.value);
   updateFacetButton(facet);
@@ -794,9 +998,11 @@ function updatePdButton() {
   );
 }
 
-function matchesQuery(c, q) {
-  if (!q) return true;
-  return c._hay.includes(q);
+export function matchesQuery(c, q) {
+  const folded = foldSearch(q).trim();
+  if (!folded) return true;
+  const hay = c._hay != null ? c._hay : foldSearch([c.name, c.sort, ...(c.aliases || [])].join(" "));
+  return hay.includes(folded);
 }
 
 function lifeSpan(c, sep) {
@@ -809,13 +1015,18 @@ function lifeSpan(c, sep) {
   return "";
 }
 
-function workFilterActive(forceSet, srcMode) {
-  return forceSet.size > 0 || srcMode !== "all";
+export function workFilterActive(forceSet, srcMode, formSet = null, openSel = null) {
+  return (
+    (forceSet?.size || 0) > 0 ||
+    (formSet?.size || 0) > 0 ||
+    (openSel?.size || 0) > 0 ||
+    (srcMode && srcMode !== "all")
+  );
 }
 
-function matchingWorksFor(c, forceSet, srcMode) {
+function matchingWorksFor(c, forceSet, srcMode, formSet = null, openSel = null) {
   const works = state.worksByComposer[c.id] || [];
-  return works.filter((w) => workMatchesFilters(w, forceSet, srcMode));
+  return works.filter((w) => workMatchesFilters(w, forceSet, srcMode, { formSet, openSel }));
 }
 
 function readUiState() {
@@ -823,8 +1034,8 @@ function readUiState() {
   for (const f of FACETS) sel[f.key] = selectedValues(el[f.key]);
   return {
     q: el.q.value.trim(),
-    scope: sel.scope,
     force: sel.force,
+    form: sel.form,
     cit: sel.cit,
     style: sel.style,
     styleSrc: selectedValues(el.styleSrc),
@@ -843,8 +1054,8 @@ function readUiState() {
 function countActiveFilters(ui) {
   let n = 0;
   if (ui.q) n += 1;
-  if (ui.scope.length) n += 1;
   if (ui.force.length) n += 1;
+  if (ui.form && ui.form.length) n += 1;
   if (ui.cit.length) n += 1;
   if (ui.style.length) n += 1;
   if (ui.pd.length) n += 1;
@@ -872,7 +1083,7 @@ function pushUrlState() {
 }
 
 function filteredComposers() {
-  const q = el.q.value.trim().toLowerCase();
+  const q = foldSearch(el.q.value.trim());
   const sel = {};
   for (const f of FACETS) sel[f.key] = new Set(selectedValues(el[f.key]));
   const pdSel = new Set(selectedValues(el.pd));
@@ -881,10 +1092,10 @@ function filteredComposers() {
   const onlyWorks = el.hasWorks.checked;
   const srcMode = el.labelSrc.value;
   const forceSet = sel.force;
-  const workActive = workFilterActive(forceSet, srcMode);
+  const formSet = sel.form;
 
   const rows = state.composers.filter((c) => {
-    if (!matchesQuery(c, q)) return false;
+    if (q && !c._hay.includes(q)) return false;
     if (onlyWorks && !(c.works_n > 0)) return false;
 
     for (const f of FACETS) {
@@ -902,11 +1113,14 @@ function filteredComposers() {
       if (!pdSel.has(bucket)) return false;
     }
 
-    if (!composerMatchesOpenLicence(c, state.worksByComposer[c.id], openSel)) return false;
-
-    const matched = matchingWorksFor(c, forceSet, srcMode);
-    c._match_n = matched.length;
-    if (workActive && matched.length === 0) return false;
+    const workRes = composerMatchesWorkAndOpenFilters(c, state.worksByComposer[c.id], {
+      forceSet,
+      formSet,
+      openSel,
+      srcMode,
+    });
+    c._match_n = workRes.matched.length;
+    if (!workRes.ok) return false;
     return true;
   });
 
@@ -930,15 +1144,17 @@ function filteredComposers() {
 
 function formatWorksCell(c, workActive) {
   const total = c.works_n || 0;
-  if (!workActive) return String(total);
+  if (!workActive || total === 0) return String(total);
   const n = c._match_n || 0;
   return `<span class="match-n">${n}</span><span class="match-sep">/</span>${total}`;
 }
 
 function renderRows() {
   const forceSet = new Set(selectedValues(el.force));
+  const formSet = new Set(selectedValues(el.form));
+  const openSel = new Set(selectedValues(el.open));
   const srcMode = el.labelSrc.value;
-  const workActive = workFilterActive(forceSet, srcMode);
+  const workActive = workFilterActive(forceSet, srcMode, formSet, openSel);
   const rows = filteredComposers();
   el.pickMsg.textContent = "";
   el.meta.textContent = `${rows.length.toLocaleString()} of ${state.composers.length.toLocaleString()} composers shown · ${state.manifest.dump_label || "dump " + state.manifest.dump_id}`;
@@ -968,13 +1184,22 @@ function renderRows() {
   el.rows.innerHTML = rows
     .map((c) => {
       const active = c.id === state.selectedId;
-      const sub = lifeSpan(c, "–") + (c.scope && c.scope !== "classical_core" ? " · " + c.scope : "");
+      const subParts = [];
+      const span = lifeSpan(c, "–");
+      if (span) subParts.push(escapeHtml(span));
+      if (c.scope && c.scope !== "classical_core") subParts.push(escapeHtml(c.scope));
+      const warnLabels = qaWarningLabels(c.qa);
+      if (warnLabels.length) {
+        subParts.push(
+          `<span class="qa-flag-note" title="${escapeHtml(warnLabels.join("; "))}">⚑ check data</span>`
+        );
+      }
       const bucket = pdBucket(c.eu_year, year);
       const euText = liveEuLabel(c.eu_year, year);
       return `<tr data-id="${escapeHtml(c.id)}"${active ? ' class="active"' : ""}>
       <td>
         <button type="button" class="row-btn" aria-pressed="${active}">${escapeHtml(c.name)}</button>
-        <span class="sub">${escapeHtml(sub)}</span>
+        <span class="sub">${subParts.join(" · ")}</span>
       </td>
       <td><span class="badge ${escapeHtml(bucket)}">${escapeHtml(euText)}</span></td>
       <td class="num">${formatWorksCell(c, workActive)}</td>
@@ -990,10 +1215,14 @@ function syncDetailForceFromFacet() {
   if (!c) return;
   const works = state.worksByComposer[c.id] || [];
   const mainForce = selectedValues(el.force);
-  if (mainForce.length === 1 && works.some((w) => w.f === mainForce[0])) {
+  const formSet = new Set(selectedValues(el.form));
+  const openSel = new Set(selectedValues(el.open));
+  const srcMode = el.labelSrc.value;
+  if (
+    mainForce.length === 1 &&
+    works.some((w) => workMatchesFilters(w, new Set([mainForce[0]]), srcMode, { formSet, openSel }))
+  ) {
     state.detailForce = mainForce[0];
-  } else if (mainForce.length === 0) {
-    state.detailForce = "";
   } else {
     state.detailForce = "";
   }
@@ -1077,6 +1306,87 @@ function periodChipsHtml(w) {
     .join("");
 }
 
+/** Format IMSLP 'For N players' counts (ints or numeric strings) into a concise label. */
+export function formatPlayers(np) {
+  const raw = Array.isArray(np) ? np : np != null && np !== "" ? [np] : [];
+  if (!raw.length) return "";
+  const nums = [];
+  const other = [];
+  for (const v of raw) {
+    const n = Number(v);
+    if (Number.isInteger(n) && n > 0) nums.push(n);
+    else if (String(v).trim()) other.push(String(v).trim());
+  }
+  if (!nums.length && !other.length) return "";
+  if (other.length) return `${[...nums, ...other].join(", ")} players`;
+  const uniq = [...new Set(nums)].sort((a, b) => a - b);
+  if (uniq.length === 1) return uniq[0] === 1 ? "1 player" : `${uniq[0]} players`;
+  const contiguous = uniq.every((v, i) => i === 0 || v === uniq[i - 1] + 1);
+  if (contiguous) return `${uniq[0]}–${uniq[uniq.length - 1]} players`;
+  return `${uniq.join(", ")} players`;
+}
+
+/** Work-level genre/form and player-count chips. */
+export function workMetaChipsHtml(w) {
+  const chips = [];
+  if (w.gf) {
+    chips.push(
+      `<span class="work-chip form" title="Genre / form (best-effort IMSLP rule)">${escapeHtml(humanizeGenreForm(w.gf))}</span>`
+    );
+  }
+  const players = formatPlayers(w.np);
+  if (players) {
+    chips.push(
+      `<span class="work-chip players" title="IMSLP 'For N players' tag (instrumental soloists, not voices)">${escapeHtml(players)}</span>`
+    );
+  }
+  return chips.join("");
+}
+
+/** Work-level IMSLP librettists / text authors (truncated when long, full list in tooltip). */
+export function workLibrettistsHtml(w) {
+  const lb = Array.isArray(w.lb) ? w.lb.filter(Boolean) : [];
+  if (!lb.length) return "";
+  const shown = lb.slice(0, LIBRETTIST_MAX_SHOWN).join("; ");
+  const extra = lb.length > LIBRETTIST_MAX_SHOWN ? ` (+${lb.length - LIBRETTIST_MAX_SHOWN} more)` : "";
+  const note =
+    "Text author(s) / librettist(s) listed on IMSLP — text copyright is separate from the composer's EU PD status.";
+  const title = lb.length > LIBRETTIST_MAX_SHOWN ? `${note} Full list: ${lb.join("; ")}` : note;
+  return `<span class="work-librettists" title="${escapeHtml(title)}">Text: ${escapeHtml(shown + extra)}</span>`;
+}
+
+function qaFlagInfo(flag) {
+  return (
+    QA_FLAG_META[flag] || {
+      label: humanizeGenreForm(flag),
+      note: "Data-quality note from the dump build.",
+      warn: false,
+    }
+  );
+}
+
+export function qaWarningLabels(qa) {
+  if (!Array.isArray(qa) || !qa.length) return [];
+  return qa
+    .map((f) => qaFlagInfo(f))
+    .filter((info) => info.warn)
+    .map((info) => info.label);
+}
+
+/** Composer-level qa_flags badge strip for the detail pane. */
+export function qaFlagsDetailHtml(qa) {
+  if (!Array.isArray(qa) || !qa.length) return "";
+  const badges = qa
+    .filter(Boolean)
+    .map((flag) => {
+      const info = qaFlagInfo(flag);
+      return `<span class="ev-badge${info.warn ? "" : " info"}" title="${escapeHtml(info.note)}">${escapeHtml(info.label)}</span>`;
+    })
+    .join("");
+  if (!badges) return "";
+  return `<div class="detail-qa" role="note"><span class="qa-heading">Data notes:</span>${badges}</div>`;
+}
+
 /** Wikidata and IMSLP styles; LLM tags have their own block (llmDetailHtml). */
 export function styleDetailLine(c) {
   const by = c._stylesBySrc || composerStylesBySource(c, []);
@@ -1125,9 +1435,13 @@ function scrollWithin(box, item) {
 /** Open a random composer (kind "composer") or one of their works (kind "work") from what the filters match. */
 function randomPick(kind) {
   const forceSet = new Set(selectedValues(el.force));
+  const formSet = new Set(selectedValues(el.form));
+  const openSel = new Set(selectedValues(el.open));
   const srcMode = el.labelSrc.value;
   let matches = filteredComposers();
-  if (kind === "work") matches = matches.filter((c) => matchingWorksFor(c, forceSet, srcMode).length);
+  if (kind === "work") {
+    matches = matches.filter((c) => matchingWorksFor(c, forceSet, srcMode, formSet, openSel).length);
+  }
   const fame = document.querySelector('input[name="pickFame"]:checked')?.value || "any";
   const pool = pickPool(matches, fame);
   const c = pickRandom(pool, state.pickSeen);
@@ -1137,7 +1451,10 @@ function randomPick(kind) {
   }
   el.pickMsg.textContent = "";
   state.pickSeen.add(c.id);
-  const work = kind === "work" ? workKey(pickRandom(matchingWorksFor(c, forceSet, srcMode))) : null;
+  const work =
+    kind === "work"
+      ? workKey(pickRandom(matchingWorksFor(c, forceSet, srcMode, formSet, openSel)))
+      : null;
   const n = matches.length.toLocaleString();
   const from = fame === "lesser" ? `the less-viewed half (${pool.length.toLocaleString()}) of ${n}` : n;
   selectComposer(c.id, { work, note: `Random ${kind} · from ${from} matching composers` });
@@ -1194,15 +1511,19 @@ function renderDetail() {
   } : undefined;
   const srcMode = el.labelSrc.value;
   const facetForces = selectedValues(el.force);
+  const formSet = new Set(selectedValues(el.form));
+  const openSel = new Set(selectedValues(el.open));
 
   let forceFilter = new Set();
   if (state.detailForce) forceFilter = new Set([state.detailForce]);
   else if (facetForces.length) forceFilter = new Set(facetForces);
 
-  const shown = works.filter((w) => workMatchesFilters(w, forceFilter, srcMode));
+  const shown = works.filter((w) => workMatchesFilters(w, forceFilter, srcMode, { formSet, openSel }));
   const picked = state.pickedWork ? shown.find((w) => workKey(w) === state.pickedWork) : null;
   if (!picked) state.pickedWork = null;
-  const forForceOptions = works.filter((w) => workMatchesFilters(w, new Set(), srcMode));
+  const forForceOptions = works.filter((w) =>
+    workMatchesFilters(w, new Set(), srcMode, { formSet, openSel })
+  );
   const forces = [...new Set(forForceOptions.map((w) => w.f).filter(Boolean))].sort();
   const forceSelect =
     state.detailForce && forces.includes(state.detailForce) ? state.detailForce : "";
@@ -1245,7 +1566,11 @@ function renderDetail() {
       c.imslp ? " — the IMSLP category page may still list scores" : ""
     }.</p>`;
   } else if (!shown.length) {
-    worksBlock = `<p class="detail-empty">No works match the current force / label-source filters for this composer.</p>`;
+    const catalogueHint =
+      openSel.has("music") && c.ocu
+        ? " — see the composer's Open-licence scores link above"
+        : "";
+    worksBlock = `<p class="detail-empty">No IMSLP works match the current work filters for this composer${catalogueHint}.</p>`;
   } else {
     worksBlock = `
     <p class="force-filter">
@@ -1260,7 +1585,7 @@ function renderDetail() {
         .map(
           (w) => `<li${w === picked ? ' class="picked"' : ""}>
             <a href="${escapeHtml(w.u)}" target="_blank" rel="noopener">${escapeHtml(w.t || "Work")}</a>
-            <span class="src">${escapeHtml(w.f)}${w.s ? " · " + escapeHtml(w.s) : ""}</span>${periodChipsHtml(w)}${workEvidenceHtml(w, evidenceOpts)}
+            <span class="src">${escapeHtml(w.f)}${w.s ? " · " + escapeHtml(w.s) : ""}</span>${workMetaChipsHtml(w)}${periodChipsHtml(w)}${workEvidenceHtml(w, evidenceOpts)}${workLibrettistsHtml(w)}
           </li>`
         )
         .join("")}
@@ -1272,6 +1597,7 @@ function renderDetail() {
     <h2>${escapeHtml(c.name)}</h2>
     <p class="years">${years ? escapeHtml(years) + " · " : ""}<span class="badge ${escapeHtml(bucket)}">${escapeHtml(liveEuLabel(c.eu_year, state.currentYear))}</span>${euBit}</p>
     ${pdNote ? `<p class="detail-pd-note" role="note">${escapeHtml(pdNote)}</p>` : ""}
+    ${qaFlagsDetailHtml(c.qa)}
     ${metaLine}
     ${llmDetailHtml(c)}
     <div class="detail-links">${links.join("") || "<span>No external links</span>"}</div>
@@ -1450,14 +1776,19 @@ async function load() {
   const policy = manifest.llm_style_policy;
   state.llmRules = llmRules(policy);
   const allStyleValues = new Set();
+  const allFormValues = new Set((manifest.facets?.genre_form || []).filter(Boolean));
   composers.forEach((c) => {
-    c._hay = [c.name, c.sort, ...(c.aliases || [])].join(" ").toLowerCase();
+    c._hay = foldSearch([c.name, c.sort, ...(c.aliases || [])].join(" "));
     for (const f of FACETS) {
       if (f.work || f.key === "style") continue;
       if (f.list && !Array.isArray(c[f.field])) c[f.field] = [];
     }
     if (!Array.isArray(c.styles)) c.styles = [];
-    c._stylesBySrc = composerStylesBySource(c, worksByComposer[c.id] || []);
+    const cWorks = worksByComposer[c.id] || [];
+    for (const w of cWorks) {
+      if (w.gf) allFormValues.add(w.gf);
+    }
+    c._stylesBySrc = composerStylesBySource(c, cWorks);
     for (const src of STYLE_SRC_ORDER) {
       for (const v of c._stylesBySrc[src]) allStyleValues.add(v);
     }
@@ -1470,6 +1801,9 @@ async function load() {
   state.composers = composers;
   state.worksByComposer = worksByComposer;
   state.styleVocab = buildStyleVocab(allStyleValues);
+  state.formVocab = [...allFormValues].sort((a, b) =>
+    humanizeGenreForm(a).localeCompare(humanizeGenreForm(b))
+  );
   state.styleSrcCoverage = computeStyleSrcCoverage(composers);
 
   if (manifest.disclaimer) el.disclaimer.textContent = manifest.disclaimer;
@@ -1482,8 +1816,8 @@ async function load() {
 
   const facets = manifest.facets || {};
   const allowed = {
-    scope: new Set(facets.scope_class || []),
     force: new Set(facets.force_family || []),
+    form: new Set(state.formVocab),
     cit: new Set(facets.citizenship_iso || []),
     style: new Set(state.styleVocab),
     ids: new Set(composers.map((c) => c.id)),
@@ -1501,6 +1835,11 @@ async function load() {
     if (f.key === "style") {
       const preferred = init.style || [];
       fillStyleFacet(preferred.filter((v) => state.styleVocab.includes(v)));
+      continue;
+    }
+    if (f.key === "form") {
+      const preferred = init.form || [];
+      fillFormFacet(preferred.filter((v) => state.formVocab.includes(v)));
       continue;
     }
     const values = facetValuesFromManifest(f, facets);

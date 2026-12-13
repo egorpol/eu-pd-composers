@@ -17,9 +17,10 @@ python -m http.server 8080 --directory viewer
 
 | File | Role |
 |---|---|
-| `data/manifest.json` | dump_id, build timestamp, optional `pd_reference_year`, facets (incl. IMSLP period vocabulary + force-source tiers), `style_tags_coverage`, pageviews window label, disclaimer |
-| `data/composers.json` | filterable composer rows (`film` when applicable; missing pageviews are `null`) |
-| `data/works_by_composer.json` | `composer_id` → work list (`st` / `fp` / `cf` when present; `hf: false` when the page links no score or recording; `fh` = file hosts when any file is off IMSLP's main server) |
+| `data/manifest.json` | dump_id, build timestamp, optional `pd_reference_year`, facets (incl. `genre_form`, `qa_flags`, IMSLP period vocabulary + force-source tiers), `style_tags_coverage`, pageviews window label, disclaimer |
+| `data/composers.json` | filterable composer rows (`film` when applicable; `qa` = composer `qa_flags` when present; missing pageviews are `null`) |
+| `data/works_by_composer.json` | `composer_id` → work list (`gf` = genre/form, `np` = IMSLP player counts, `lb` = IMSLP librettists/text authors, `st` / `fp` / `cf` when present; `hf: false` when the page links no score or recording; `fh` = file hosts when any file is off IMSLP's main server) |
+| `fonts/` | self-hosted variable WOFF2 subsets (`Fraunces` and `IBM Plex Sans`, SIL OFL 1.1) — zero third-party font requests |
 
 ## Filters & URL state
 
@@ -27,8 +28,10 @@ The filter panel is a collapsible `<details>` (“Filters · N active”): open 
 
 Filters are grouped:
 
-- **Composer** — EU public domain (live), **Open licence** (music under an open licence / open-licence editions; independent of EU PD), Scope, Citizenship, **Style** (with **Style source**).
-- **Works on IMSLP** — Has works for, Label source, “Only with IMSLP works”. A composer matches when at least one work satisfies all work filters.
+- **Composer** — EU public domain (live), **Open licence** (music under an open licence / open-licence editions; independent of EU PD), Citizenship, **Style** (with **Style source**).
+- **Works on IMSLP** — Has works for, **Genre / form**, Label source, “Only with IMSLP works”. A composer matches when at least one work satisfies all work filters (and open-licence filters, when selected).
+
+Search folds diacritics and non-decomposing Latin letters (`Dvorak`, `Bartok`, `Lutoslawski`, `Sorensen`, `Strauss`, `Part`) across display names, sort names, and aliases.
 
 **EU public domain** has five mutually exclusive buckets computed in the browser from `eu_year` and the current calendar year (`PD now` / enters next 1 January / enters within Y+2–Y+5 / later / no death date). Multi-select is a union; default is `PD now`. The results “EU” column and detail pane show this live state (not the dump-frozen `eu` status). The “as of YEAR” note lives in the ⓘ hint.
 
@@ -63,14 +66,7 @@ chosen rule keeps (`none` when it keeps none) and one line per model with its ow
 tags and period (`no style tags` for abstention, `not labelled` for a missing row).
 Never-labelled composers omit the block.
 
-Each work row shows IMSLP's own rights evidence as badges (tooltips give IMSLP's
-meaning; none is a legal determination). Copyright warnings: not PD in EU / US,
-in copyright and hosted by permission (`nonpd_licensed`, `permission_granted`),
-licensed via BMI / ASCAP / GEMA, PD in US only (`pd_us_*`). Neutral notes: WIMA
-files, no files on the page (`hf: false`), files on IMSLP's US or life+50
-servers (`fh`), and open-licence score blocks (`ol` / `os` / `of`: licence ids,
-music vs edition, non-PDF formats). Composer detail links an open-score catalogue
-when `ocu` / `ocl` are present.
+Each work row shows best-effort genre/form (`gf`), IMSLP player counts (`np`, instrumental soloists, not voices), IMSLP periods (`st`), text authors / librettists (`lb`, truncated after two names with the full list in the tooltip and a separate-copyright reminder), and IMSLP's own rights evidence as badges (tooltips give IMSLP's meaning; none is a legal determination). Copyright warnings: not PD in EU / US, in copyright and hosted by permission (`nonpd_licensed`, `permission_granted`), licensed via BMI / ASCAP / GEMA, PD in US only (`pd_us_*`). Neutral notes: WIMA files, no files on the page (`hf: false`), files on IMSLP's US or life+50 servers (`fh`), and open-licence score blocks (`ol` / `os` / `of`: licence ids, music vs edition, non-PDF formats). Composer detail links an open-score catalogue when `ocu` / `ocl` are present, and shows any composer-level `qa_flags` (`qa`) as data-note badges (with a `⚑ check data` cue in the results list for date- or identity-conflict warnings).
 
 When the browser's calendar year is later than the dump's PD reference year,
 the viewer shows a notice for composers who have since entered the EU public
@@ -80,12 +76,16 @@ any IMSLP “not PD in EU” badges for that composer carry a muted snapshot lab
 Check the IMSLP work page for its current status. In the r021 snapshot, the
 2027 rollover affects 21 composers, and 360 of their 420 works carry that flag.
 
-**Open licence** is independent of EU public domain: *music under an open licence*
-matches a composer with an open catalogue or ≥1 work with scope `composition`;
-*open-licence editions* matches ≥1 work with scope `edition`. Empty selection =
-no filter. These are uploader-/site-asserted licences, not a legal determination.
+**Open licence** is independent of EU public domain and aligns with the work list,
+matching-works counts, and **Random work**: *music under an open licence* matches
+a composer with ≥1 IMSLP work of scope `composition` (or, when no IMSLP work
+filter is active, a linked open-licence catalogue); *open-licence editions*
+matches ≥1 work with scope `edition`. When an Open licence option is selected,
+the composer detail work list and **Random work** restrict to matching works.
+Empty selection = no filter. These are uploader-/site-asserted licences, not a
+legal determination.
 
-Filters, sort, and selected composer id are mirrored into the query string (`history.replaceState`) for shareable links (`style`, `styleSrc=wikidata,imslp,llm`, `open=music,edition`). Legacy URLs keep working: `eu=pd` → `pd=now`; `eu=not_pd` → `pd=next,soon,later`; `eu=unknown_death` → `pd=unknown`; `pd=within5` → `pd=next,soon`; `ist=X` / `imslpStyle=X` → `style=X` with `styleSrc=imslp`; bare `style=Y` still applies with all sources on.
+Filters, sort, and selected composer id are mirrored into the query string (`history.replaceState`) for shareable links (`form=sonata`, `style`, `styleSrc=wikidata,imslp,llm`, `open=music,edition`). Legacy URLs keep working: `eu=pd` → `pd=now`; `eu=not_pd` → `pd=next,soon,later`; `eu=unknown_death` → `pd=unknown`; `pd=within5` → `pd=next,soon`; `ist=X` / `imslpStyle=X` → `style=X` with `styleSrc=imslp`; bare `style=Y` still applies with all sources on; legacy `scope=` is safely ignored.
 
 ## Random pick
 
