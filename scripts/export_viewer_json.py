@@ -93,6 +93,16 @@ def _pipe_list(v) -> list[str]:
     return [p for p in text.split("|") if p]
 
 
+def _int_pipe_list(v) -> list[int | str]:
+    items = _pipe_list(v)
+    if not items:
+        return []
+    out: list[int | str] = []
+    for p in items:
+        out.append(int(p) if p.isdigit() else p)
+    return out
+
+
 def _optional_int(v):
     cleaned = _clean(v)
     if cleaned == "" or cleaned is None:
@@ -134,8 +144,12 @@ def export(dump_id: str, out_dir: Path) -> None:
     has_imslp_fp = "imslp_first_published" in works.columns
     has_imslp_cf = "imslp_copyright_flags" in works.columns
     has_file_hosts = "imslp_file_hosts" in works.columns
+    has_genre_form = "genre_form" in works.columns
+    has_n_players = "imslp_n_players" in works.columns
+    has_librettists = "imslp_librettists" in works.columns
     has_open_work = all(col in works.columns for col in OPEN_WORK_COLUMNS)
     has_open_composer = all(col in composers.columns for col in OPEN_COMPOSER_COLUMNS)
+    has_qa_flags = "qa_flags" in composers.columns
 
     meta = {}
     meta_path = dump_meta_path(dump_id)
@@ -202,10 +216,15 @@ def export(dump_id: str, out_dir: Path) -> None:
                 entry["ocu"] = ocu
             if ocl:
                 entry["ocl"] = ocl
+        if has_qa_flags:
+            qa = _pipe_list(row.get("qa_flags"))
+            if qa:
+                entry["qa"] = qa
         composer_rows.append(entry)
 
     by_composer: dict[str, list] = defaultdict(list)
     imslp_style_counts: Counter[str] = Counter()
+    genre_form_counts: Counter[str] = Counter()
     force_src_tiers: set[str] = set()
 
     for _, row in works.iterrows():
@@ -251,6 +270,19 @@ def export(dump_id: str, out_dir: Path) -> None:
                 work_entry["os"] = oscope
             if ofmts:
                 work_entry["of"] = ofmts
+        if has_genre_form:
+            gf = str(_clean(row.get("genre_form")))
+            if gf:
+                work_entry["gf"] = gf
+                genre_form_counts[gf] += 1
+        if has_n_players:
+            np_vals = _int_pipe_list(row.get("imslp_n_players"))
+            if np_vals:
+                work_entry["np"] = np_vals
+        if has_librettists:
+            lb = _pipe_list(row.get("imslp_librettists"))
+            if lb:
+                work_entry["lb"] = lb
         by_composer[cid].append(work_entry)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -270,8 +302,10 @@ def export(dump_id: str, out_dir: Path) -> None:
     scopes = sorted({c["scope"] for c in composer_rows if c["scope"]})
     eu_statuses = sorted({c["eu"] for c in composer_rows if c["eu"]})
     forces = sorted({f for c in composer_rows for f in c["forces"]})
+    genre_forms = sorted(genre_form_counts)
     styles = sorted({s for c in composer_rows for s in c["styles"]})
     countries = sorted({x for c in composer_rows for x in c["cit"]})
+    qa_flags = sorted({q for c in composer_rows for q in c.get("qa", [])})
     imslp_styles = dict(
         sorted(imslp_style_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     )
@@ -306,10 +340,12 @@ def export(dump_id: str, out_dir: Path) -> None:
             "eu_pd_status": eu_statuses,
             "scope_class": scopes,
             "force_family": forces,
+            "genre_form": genre_forms,
             "style_tags": styles,
             "citizenship_iso": countries,
             "imslp_style": imslp_styles,
             "force_family_src": sorted(force_src_tiers),
+            "qa_flags": qa_flags,
         },
         "style_tags_coverage": style_tags_coverage,
         "llm_style_policy": llm_policy,

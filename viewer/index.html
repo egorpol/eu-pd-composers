@@ -8,12 +8,6 @@
       name="description"
       content="Filter likely EU life+70 public-domain composers and linked IMSLP works."
     />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
-      rel="stylesheet"
-    />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -46,7 +40,7 @@
         <input
           id="q"
           type="search"
-          placeholder="Name or alias…"
+          placeholder="Name or alias (accents optional)…"
           autocomplete="off"
         />
       </label>
@@ -111,17 +105,11 @@
                 <p class="facet-hint" id="openHint" hidden>
                   Uploader- or site-asserted Creative Commons / open licences on
                   scores — not a legal determination, and not the same as public
-                  domain.
+                  domain. Filters both composers and their work list below (and
+                  Random work); composers with a linked open-licence catalogue
+                  also match “Music under an open licence”.
                 </p>
                 <div class="facet-options" id="open"></div>
-              </fieldset>
-
-              <fieldset class="facet" data-facet="scope">
-                <div class="facet-head">
-                  <legend>Scope</legend>
-                  <button type="button" class="facet-clear">Any</button>
-                </div>
-                <div class="facet-options" id="scope"></div>
               </fieldset>
 
               <fieldset class="facet" data-facet="cit">
@@ -179,6 +167,28 @@
                   <button type="button" class="facet-clear">Any</button>
                 </div>
                 <div class="facet-options" id="force"></div>
+              </fieldset>
+
+              <fieldset class="facet" data-facet="form">
+                <div class="facet-head">
+                  <legend>Genre / form</legend>
+                  <button
+                    type="button"
+                    class="hint-toggle"
+                    aria-expanded="false"
+                    aria-controls="formHint"
+                    title="About Genre / form"
+                  >
+                    <span aria-hidden="true">ⓘ</span>
+                    <span class="sr-only">About Genre / form</span>
+                  </button>
+                  <button type="button" class="facet-clear">Any</button>
+                </div>
+                <p class="facet-hint" id="formHint" hidden>
+                  Best-effort form from IMSLP categories and titles; works
+                  without a form tag are excluded when a form is selected.
+                </p>
+                <div class="facet-options" id="form"></div>
               </fieldset>
               <div class="work-options">
                 <label class="field label-src">

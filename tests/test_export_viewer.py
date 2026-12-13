@@ -84,6 +84,7 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
                 work_categories_present="piano_solo|orchestral",
                 open_catalogue_url="https://example.com/scores/",
                 open_catalogue_licence="CC-BY-4.0",
+                qa_flags="gnd_death_conflict|list_years_conflict",
             ),
             _base_composer(
                 composer_id="Q2",
@@ -97,6 +98,7 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
                 eu_pd_year="2050",
                 work_categories_present="chamber",
                 works_count_total="1",
+                qa_flags="",
             ),
             _base_composer(
                 composer_id="Q3",
@@ -107,6 +109,7 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
                 pageviews_enwiki="42",
                 work_categories_present="",
                 works_count_total="0",
+                qa_flags="manual_override",
             ),
         ]
     )
@@ -115,10 +118,12 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
             _base_work(
                 work_id="W1",
                 composer_id="Q1",
+                genre_form="sonata",
+                imslp_n_players="1|2",
                 imslp_style="Romantic|Early 20th century",
                 imslp_first_published="1926",
                 imslp_copyright_flags="nonpd_eu|nonpd_us",
-                imslp_librettists="Someone",
+                imslp_librettists="Goethe, Johann Wolfgang von|Heine, Heinrich",
                 has_files="true",
                 imslp_file_hosts="ca|us",
                 imslp_open_licences="CC-BY-SA-4.0",
@@ -131,6 +136,8 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
                 title="Empty evidence",
                 force_family="orchestral",
                 force_family_src="llm",
+                genre_form="",
+                imslp_n_players="",
                 imslp_style="",
                 imslp_first_published="",
                 imslp_copyright_flags="",
@@ -147,9 +154,12 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
                 title="Quartet",
                 force_family="chamber",
                 force_family_src="imslp_geninfo",
+                genre_form="string_quartet",
+                imslp_n_players="4",
                 imslp_style="Baroque",
                 imslp_first_published="1900",
                 imslp_copyright_flags="pd_eu_rost",
+                imslp_librettists="",
                 has_files="true",
                 imslp_file_hosts="ca",
                 imslp_open_licences="CC-BY-4.0",
@@ -171,10 +181,13 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
     assert by_id["Q1"]["views"] is None
     assert by_id["Q1"]["ocu"] == "https://example.com/scores/"
     assert by_id["Q1"]["ocl"] == "CC-BY-4.0"
+    assert by_id["Q1"]["qa"] == ["gnd_death_conflict", "list_years_conflict"]
     assert "film" not in by_id["Q2"]
+    assert "qa" not in by_id["Q2"]
     assert by_id["Q2"]["views"] == 0
     assert "ocu" not in by_id["Q2"] and "ocl" not in by_id["Q2"]
     assert by_id["Q3"]["film"] is True
+    assert by_id["Q3"]["qa"] == ["manual_override"]
     assert by_id["Q3"]["views"] == 42
     # One authority link: GND when present, else VIAF, else none.
     assert (by_id["Q2"]["gnd"], "viaf" in by_id["Q2"]) == ("118551027", False)
@@ -185,10 +198,11 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
     assert w1["st"] == ["Romantic", "Early 20th century"]
     assert w1["fp"] == 1926
     assert w1["cf"] == ["nonpd_eu", "nonpd_us"]
-    assert "librettists" not in w1
+    assert w1["gf"] == "sonata"
+    assert w1["np"] == [1, 2]
+    assert w1["lb"] == ["Goethe, Johann Wolfgang von", "Heine, Heinrich"]
     assert w1["fh"] == ["ca", "us"]
     assert "hf" not in w1
-    assert "imslp_librettists" not in w1
     assert w1["ol"] == ["CC-BY-SA-4.0"]
     assert w1["os"] == "composition"
     assert w1["of"] == ["musicxml", "pdf"]
@@ -197,11 +211,15 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
     assert "st" not in w2
     assert "fp" not in w2
     assert "cf" not in w2
+    assert "gf" not in w2 and "np" not in w2 and "lb" not in w2
     assert w2["hf"] is False
     assert "fh" not in w2
     assert "ol" not in w2 and "os" not in w2 and "of" not in w2
 
     w3 = w_map["Q2"][0]
+    assert w3["gf"] == "string_quartet"
+    assert w3["np"] == [4]
+    assert "lb" not in w3
     assert "hf" not in w3
     assert "fh" not in w3
     assert w3["ol"] == ["CC-BY-4.0"]
@@ -209,6 +227,12 @@ def test_export_evidence_keys_and_film_and_null_views(patched_paths):
     assert w3["of"] == ["pdf"]
 
     assert manifest["pageviews_window_label"] == "2025"
+    assert manifest["facets"]["genre_form"] == ["sonata", "string_quartet"]
+    assert manifest["facets"]["qa_flags"] == [
+        "gnd_death_conflict",
+        "list_years_conflict",
+        "manual_override",
+    ]
     assert list(manifest["facets"]["imslp_style"].items()) == [
         ("Baroque", 1),
         ("Early 20th century", 1),
@@ -233,10 +257,13 @@ def test_export_without_evidence_columns(patched_paths):
     work = w_map["Q1"][0]
     assert set(work) == {"t", "u", "f", "s"}
     c_rows = json.loads((out / "composers.json").read_text(encoding="utf-8"))
-    assert "ocu" not in c_rows[0] and "ocl" not in c_rows[0]
+    assert "ocu" not in c_rows[0] and "ocl" not in c_rows[0] and "qa" not in c_rows[0]
     assert "ol" not in work and "os" not in work and "of" not in work
+    assert "gf" not in work and "np" not in work and "lb" not in work
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["facets"]["imslp_style"] == {}
+    assert manifest["facets"]["genre_form"] == []
+    assert manifest["facets"]["qa_flags"] == []
     assert manifest["facets"]["force_family_src"] == ["imslp_tags"]
     assert manifest["pageviews_window_label"] == "2025"
 
