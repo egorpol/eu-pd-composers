@@ -1,6 +1,7 @@
 import csv
 import json
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -662,3 +663,23 @@ def test_cli_future_dump_blind_owner_redaction_and_scan_aggregates(cache_dir, tm
 def test_missing_gold_directory_fails_closed(tmp_path):
     with pytest.raises(FileNotFoundError):
         audit.BlindFilter.load(tmp_path / "missing", {}, [])
+
+
+def test_gnd_gap_ids_independent_of_pipeline_regex(monkeypatch):
+    monkeypatch.setattr(
+        audit.authorities,
+        "GND_ID_RE",
+        re.compile(r"^(?:1[0-4]?\d{7}[0-9X]|[47]\d{6}-\d|[1-9]\d{0,7}-[0-9X]|3\d{7}[0-9X])\Z"),
+    )
+    entity = {"claims": {"P227": [
+        claim("1123456789"),
+        claim("1212345678"),
+        claim("131234567X"),
+        claim("1412345678"),
+        claim("1233333333", rank="deprecated"),
+    ]}}
+    assert audit.gnd_gap_ids(composer("Q1"), entity) == ["1212345678", "131234567X"]
+    assert audit.gnd_gap_ids(composer("Q1", gnd_id="1212345678"), entity) == []
+    assert audit.NEW_GND.fullmatch("1412345678")
+    assert not audit.GND_12_13.fullmatch("1212345678\n")
+    assert not audit.NEW_GND.fullmatch("1412345678\n")

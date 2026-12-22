@@ -37,7 +37,8 @@ OTHER_DEATH_QA = frozenset({
     "imslp_dates_conflict", "death_from_list", "death_rank_conflict",
     "implausible_lifespan", "death_imprecise",
 })
-NEW_GND = re.compile(r"1[0123]?\d{7}[0-9X]", re.ASCII)
+NEW_GND = re.compile(r"1[0-4]?\d{7}[0-9X]\Z", re.ASCII)
+GND_12_13 = re.compile(r"1[23]\d{7}[0-9X]\Z", re.ASCII)
 ROLES = ("librettist", "translator", "editor", "arranger")
 LINK_ROLES = {
     "linklib": "librettist", "linktr": "translator", "linktran": "translator",
@@ -694,7 +695,7 @@ def gnd_gap_ids(composer: Row, entity: dict) -> list[str]:
         return []
     return [
         key for key in authorities.claim_strings(entity_claims(entity), "P227")
-        if NEW_GND.fullmatch(key) and not authorities.GND_ID_RE.fullmatch(key)
+        if GND_12_13.fullmatch(key)
     ]
 
 
