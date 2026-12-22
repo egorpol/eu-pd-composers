@@ -12,6 +12,7 @@ committed ledger into the dump's four `llm_style_*` columns.
 | `style_labels.jsonl` | One JSON object per line: one `(composer, condition, model)` decision |
 | `runs.jsonl` | One JSON object per labelling run (args, CLI version, counts, failures) |
 | `pilot_ids.txt` | Deterministic ~100-composer pilot sample (`scripts/pilot_sample.py`) |
+| `sensitivity_ids.txt` | Deterministic 500-composer stratified sensitivity & replicate sample (`scripts/sensitivity_sample.py`) |
 
 `style_labels.jsonl` is created by the maintainer's pilot / full runs
 (`scripts/llm_style_pass.py`). Do not invent ledger rows by hand.
@@ -22,7 +23,7 @@ committed ledger into the dump's four `llm_style_*` columns.
 |---|---|
 | `composer_id` | Wikidata Q-id (dump key) |
 | `condition` | `closed` (model knowledge only) or `grounded` (Wikipedia lead supplied) |
-| `backend` | `codex`, `cursor` or `claude` (Claude Code CLI, `claude -p`) |
+| `backend` | `codex`, `cursor`, `claude` (Claude Code CLI, `claude -p`), or `antigravity` (sensitivity workflow) |
 | `model` | Pinned model id passed to the CLI |
 | `effort` | Reasoning effort (codex, claude); empty string when unused |
 | `prompt_version` | Per condition (`PROMPT_VERSIONS`): `closed` = `style-v1`; `grounded` = `style-v2` (lead + own knowledge). `style-v1` grounded rows are the strict lead-only variant, kept as a finding |
@@ -74,5 +75,6 @@ Changing the input record (e.g. a refreshed Wikipedia lead) changes
 - `scripts/fetch_wikipedia_leads.py` — cache Wikipedia leads (`wikipedia_lead`)
 - `scripts/llm_style_pass.py` — labelling runner (ledger writer)
 - `scripts/apply_llm_styles.py` — offline grounded-consensus replay into dumps
-- `scripts/style_agreement.py` — markdown/JSON agreement report; `--three-way` compares the full-pass labellers on composers whose input hash all of them share
+- `scripts/style_agreement.py` — markdown/JSON agreement report; `--three-way` compares the full-pass labellers on composers whose input hash all of them share; `--sensitivity` compares 4th-vendor / reasoning-tier sensitivity runs on shared inputs
 - `scripts/pilot_sample.py` — stratified pilot id list
+- `scripts/sensitivity_sample.py` — stratified 500-composer sensitivity & replicate id list
