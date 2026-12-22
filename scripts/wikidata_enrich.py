@@ -189,12 +189,16 @@ def _claim_entity_ids(claims: dict, pid: str) -> list[str]:
     return ids
 
 
-def _parse_time_value(value: Any) -> Optional[tuple[Optional[str], Optional[int], str, bool]]:
+_TimeValue = tuple[Optional[str], Optional[int], str, bool]
+_UNBOUNDED_DEATH: _TimeValue = (None, None, "unknown", True)
+
+
+def _parse_time_value(value: Any, *, interval_start: bool = False) -> Optional[_TimeValue]:
     if not isinstance(value, dict) or not isinstance(value.get("time"), str):
         return None
     try:
         precision = int(value.get("precision", 9))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if precision not in _PRECISION_MAP:
         return None
@@ -203,11 +207,11 @@ def _parse_time_value(value: Any) -> Optional[tuple[Optional[str], Optional[int]
         return None
     sign, year_s, month, day = m.groups()
     year = int(year_s) * (1 if sign == "+" else -1)
-    if precision == 8:
-        year = year // 10 * 10 + 9
-    elif precision < 8:
+    if precision < 9:
+        # Decades span years ending 0–9. Centuries and larger units start at year 1.
         span = 10 ** (9 - precision)
-        year = (year - 1) // span * span + span
+        start = year // span * span if precision == 8 else (year - 1) // span * span + 1
+        year = start if interval_start else start + span - 1
     if precision >= 11:
         iso = f"{year:04d}-{month}-{day}" if year >= 0 else None
     elif precision == 10:
@@ -217,35 +221,81 @@ def _parse_time_value(value: Any) -> Optional[tuple[Optional[str], Optional[int]
     return iso, year if year > 0 else None, _PRECISION_MAP[precision], precision < 9
 
 
-def _parse_time_claim(
-    claims: dict, pid: str,
-) -> tuple[Optional[str], Optional[int], str, bool, bool]:
-    """Return (iso_date_or_year, year, precision_label, conflict, imprecise).
+def _parse_time_snak(snak: Any, *, interval_start: bool = False) -> Optional[_TimeValue]:
+    if not isinstance(snak, dict) or snak.get("snaktype") != "value":
+        return None
+    datavalue = snak.get("datavalue")
+    if not isinstance(datavalue, dict):
+        return None
+    return _parse_time_value(datavalue.get("value"), interval_start=interval_start)
 
-    Ignore deprecated claims; use the first usable preferred value, otherwise
-    the first usable normal value. Conflicts compare years within that rank.
-    For conservative PD math, coarse dates use the interval's final year.
-    Wikidata decades span years ending 0–9 (1855 → 1859); centuries and larger
-    units start at year 1 (1801–1900 → 1900, 1901–2000 → 2000). The encoded
-    year can lie anywhere in the interval, including its final year.
-    """
-    by_rank: dict[str, list[tuple[Optional[str], Optional[int], str, bool]]] = {
-        "preferred": [], "normal": [],
-    }
+
+def _parse_death_claim(claim: dict, snak: dict) -> Optional[_TimeValue]:
+    parsed = _parse_time_snak(snak)
+    if parsed is None and snak.get("snaktype") != "somevalue":
+        return None
+    qualifiers = claim.get("qualifiers") or {}
+    earliest = [
+        item for item in qualifiers.get("P1319") or ()
+        if isinstance(item, dict) and item.get("snaktype") in {"value", "somevalue"}
+    ]
+    latest = [
+        upper[1] for item in qualifiers.get("P1326") or ()
+        if (upper := _parse_time_snak(item)) and upper[1] is not None
+    ]
+    latest_bound = max(latest, default=None)
+    if parsed is None:
+        return _UNBOUNDED_DEATH if earliest and latest_bound is None else None
+    if not earliest and latest_bound is None:
+        return parsed
+
+    iso, year, label, coarse = parsed
+    if latest_bound is not None:
+        bound = max(year or latest_bound, latest_bound)
+    elif coarse and year is not None:
+        bound = year
+    else:
+        return _UNBOUNDED_DEATH
+    if any(
+        lower[1] > bound for item in earliest
+        if (lower := _parse_time_snak(item, interval_start=True)) and lower[1] is not None
+    ):
+        return _UNBOUNDED_DEATH
+    if bound != year:
+        iso = f"{bound:04d}"
+        if not coarse:
+            label = "year"
+    return iso, bound, label, True
+
+
+def _best_time_candidates(claims: dict, pid: str) -> list[_TimeValue]:
+    by_rank: dict[str, list[_TimeValue]] = {"preferred": [], "normal": []}
     for claim in claims.get(pid, []):
         rank = claim.get("rank", "normal")
         if rank not in by_rank:
             continue
         snak = claim.get("mainsnak", {})
-        if snak.get("snaktype") != "value":
-            continue
-        value = snak.get("datavalue", {}).get("value")
-        parsed = _parse_time_value(value)
+        parsed = _parse_death_claim(claim, snak) if pid == "P570" else _parse_time_snak(snak)
         if parsed is not None:
             by_rank[rank].append(parsed)
-    candidates = by_rank["preferred"] or by_rank["normal"]
+    return by_rank["preferred"] or by_rank["normal"]
+
+
+def _parse_time_claim(
+    claims: dict, pid: str,
+) -> tuple[Optional[str], Optional[int], str, bool, bool]:
+    """Return (iso_date_or_year, year, precision_label, conflict, imprecise).
+
+    Use the first usable preferred value, otherwise the first usable normal
+    value. Compare years within that rank. An unbounded death claim at that
+    rank withholds the year even if there is another claim with a year.
+    """
+    candidates = _best_time_candidates(claims, pid)
     if not candidates:
         return None, None, "unknown", False, False
+    if _UNBOUNDED_DEATH in candidates:
+        conflict = any(candidate != _UNBOUNDED_DEATH for candidate in candidates)
+        return None, None, "unknown", conflict, True
     iso, year, prec_label, imprecise = candidates[0]
     conflict = len({c[1] for c in candidates}) > 1
     return iso, year, prec_label, conflict, imprecise
@@ -270,9 +320,7 @@ def deprecated_years(claims: dict, pid: str) -> set[int]:
         if claim.get("rank") != "deprecated":
             continue
         snak = claim.get("mainsnak", {})
-        if snak.get("snaktype") != "value":
-            continue
-        parsed = _parse_time_value(snak.get("datavalue", {}).get("value"))
+        parsed = _parse_time_snak(snak)
         if parsed and parsed[1] is not None:
             years.add(parsed[1])
     return years
@@ -293,11 +341,11 @@ def imprecise_interval(claims: dict, pid: str) -> Optional[tuple[int, int]]:
 def _usable_fallback(
     claims: dict, pid: str, year: Optional[int], fallback: Optional[int], refine: bool,
 ) -> bool:
-    """A fallback fills a missing year or, with `refine`, a coarse one it lies inside."""
+    """A fallback fills a missing, unasserted year or refines a coarse one."""
     if fallback is None or fallback in deprecated_years(claims, pid):
         return False
     if year is None:
-        return True
+        return pid != "P570" or _UNBOUNDED_DEATH not in _best_time_candidates(claims, pid)
     interval = imprecise_interval(claims, pid) if refine else None
     return fallback != year and interval is not None and interval[0] <= fallback <= interval[1]
 
@@ -316,9 +364,9 @@ def apply_year_fallbacks(
     year (decade, century) that it lies inside: "19th century" is stored as
     1900, and the list's 1876 states the same claim precisely. Only list years
     refine; a prior dump's year may be an older coarse reading. Death years are
-    never refined: a coarse Wikidata death often encodes "after 1912", and the
-    list's 1912 there is the last year the composer was known alive, so using it
-    would claim the public domain too early.
+    never refined. An active best-rank death claim with only a lower bound
+    also blocks fallbacks, since the list may give the last year the composer
+    was known alive.
     A fallback equal to a deprecated Wikidata year is rejected: that value was
     explicitly marked wrong. Returns birth_year, death_year, date_precision and
     qa_flags with `*_from_list` and lifespan flags recomputed on final years.

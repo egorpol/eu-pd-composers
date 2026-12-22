@@ -50,6 +50,24 @@ def test_wikidata_ids_prefer_preferred_rank_and_skip_deprecated_or_malformed():
     assert authorities.wikidata_authority_ids({"claims": {}}) == {"gnd_id": "", "viaf_id": ""}
 
 
+@pytest.mark.parametrize("prefix", range(10, 15))
+def test_gnd_id_accepts_all_new_prefixes_and_check_characters(prefix):
+    for check_character in "0123456789X":
+        identifier = f"{prefix}0000000{check_character}"
+        assert authorities.GND_ID_RE.match(identifier)
+        assert authorities.wikidata_authority_ids(entity("Q1", gnd=[identifier]))["gnd_id"] == identifier
+
+
+@pytest.mark.parametrize("identifier", ["11850077X", "4032009-1", "7123456-7", "123-X", "31234567X"])
+def test_gnd_id_keeps_legacy_formats(identifier):
+    assert authorities.GND_ID_RE.match(identifier)
+
+
+@pytest.mark.parametrize("identifier", ["1500000000", "12000000000", "1219482854\n"])
+def test_gnd_id_rejects_out_of_range_prefixes_lengths_and_trailing_newlines(identifier):
+    assert authorities.GND_ID_RE.match(identifier) is None
+
+
 @pytest.mark.parametrize("value, year", [
     (["1942"], 1942), (["1865-05-22"], 1865), ("1901", 1901), ([], None), (None, None), (["-0500"], None),
 ])

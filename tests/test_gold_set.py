@@ -11,6 +11,7 @@ import pytest
 
 import common
 import gold_set as gs
+from authorities import GND_ID_RE
 from force_family import GENRE_FORMS, map_genre_form
 
 
@@ -313,6 +314,17 @@ def test_form_template_matches_scorer_vocabulary():
     # The one-click source fills the form the import keeps unchanged; the GND link is the canonical URI.
     assert 'const gnd = "GND " + it.gnd_id;' in template and '"https://d-nb.info/gnd/" + enc(it.gnd_id)' in template
     assert gs._cell("death_source", "GND 118590219") == "GND 118590219"
+
+
+@pytest.mark.parametrize("identifier, expected", [
+    ("1219482854", "GND 1219482854"),
+    ("1402493924", "GND 1402493924"),
+    ("1500000000", "1500000000"),
+])
+def test_death_source_normalizes_bare_gnd_with_shared_validation(identifier, expected):
+    assert gs.GND_ID is GND_ID_RE
+    assert gs._cell("death_source", identifier) == expected
+    assert gs._cell("notes", identifier) == identifier
 
 
 def test_import_form_answers(tmp_path):
