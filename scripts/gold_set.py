@@ -43,6 +43,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from apply_llm_styles import POLICY_CONDITION, POLICY_LABELLERS, POLICY_PROMPT_VERSION  # noqa: E402
+from authorities import GND_ID_RE  # noqa: E402
 from common import DATA_DIR, REPO_ROOT, TOOL_VERSION, dump_meta_path, dump_tsv_path, pipe_split  # noqa: E402
 from force_family import FORCE_FAMILIES  # noqa: E402
 from llm_style_pass import cache_get_readonly  # noqa: E402
@@ -586,7 +587,7 @@ def run_kit(args: argparse.Namespace) -> Path:
 # Form store collection → sheet part it fills.
 FORM_COLLECTIONS = {"answers": "sheet", "recheck": "recheck"}
 # A bare identifier in death_source is a GND number (Wikidata P227 format).
-GND_ID = re.compile(r"1[01]?\d{7}[0-9X]|[47]\d{6}-\d|[1-9]\d{0,7}-[0-9X]|3\d{7}[0-9X]")
+GND_ID = GND_ID_RE
 
 
 def _cell(field: str, value: Any) -> str:

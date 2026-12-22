@@ -24,7 +24,7 @@ AUTHORITY_COLUMNS = ("gnd_id", "viaf_id")
 # QA flags this stage owns (recomputed on every run).
 GND_FLAGS = ("gnd_from_lobid", "gnd_death_conflict")
 # Wikidata's format constraints for P227 and P214.
-GND_ID_RE = re.compile(r"^(?:1[01]?\d{7}[0-9X]|[47]\d{6}-\d|[1-9]\d{0,7}-[0-9X]|3\d{7}[0-9X])$")
+GND_ID_RE = re.compile(r"^(?:1[0-4]?\d{7}[0-9X]|[47]\d{6}-\d|[1-9]\d{0,7}-[0-9X]|3\d{7}[0-9X])\Z")
 VIAF_ID_RE = re.compile(r"^[1-9]\d(?:\d{0,7}|\d{17,20})$")
 # GND professions that make a name match a composer ("Komponist", "Komponistin").
 COMPOSER_PROFESSIONS = {"https://d-nb.info/gnd/4032009-1", "https://d-nb.info/gnd/4032010-8"}

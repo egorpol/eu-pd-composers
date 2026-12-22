@@ -131,6 +131,25 @@ def test_existing_new_columns_and_missing_entity_are_preserved(source):
     assert report["qa_flags_counts"]["not_human"] == 1
 
 
+@pytest.mark.parametrize("snaktype", ["value", "somevalue"])
+def test_remap_clears_public_domain_status_without_reusing_unbounded_death_year(monkeypatch, snaktype):
+    composers = pd.DataFrame([composer("Q1", "First", 1954)])
+    ent = entity("Q1", 1954)
+    death = ent["claims"]["P570"][0]
+    death["qualifiers"] = {"P1319": [death["mainsnak"].copy()]}
+    death["mainsnak"]["snaktype"] = snaktype
+    monkeypatch.setattr(common, "cache_get", lambda _, qid: ent)
+
+    out, report = remap_composers.remap_composers(composers, 2026)
+    assert out.at[0, "death_year"] == ""
+    assert out.at[0, "eu_pd_year"] == ""
+    assert out.at[0, "eu_pd_status"] == "unknown_death"
+    assert out.at[0, "years_until_eu_pd"] == ""
+    assert out.at[0, "date_precision"] == "year"
+    assert out.at[0, "qa_flags"] == "death_imprecise"
+    assert report["field_change_counts"]["death_year"] == 1
+
+
 def test_preserves_qa_flags_from_later_pipeline_stages(source):
     composers, _ = source
     composers["qa_flags"] = ["death_rank_conflict|manual_override|imslp_dates_conflict",

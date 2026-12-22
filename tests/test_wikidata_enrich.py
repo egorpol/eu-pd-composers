@@ -20,6 +20,10 @@ def time_claim(year, *, rank="normal", precision=9, snaktype="value"):
     }
 
 
+def time_snak(year, *, precision=9):
+    return time_claim(year, precision=precision)["mainsnak"]
+
+
 def id_claim(qid):
     return {"mainsnak": {"snaktype": "value", "datavalue": {"value": {"id": qid}}}}
 
@@ -246,11 +250,143 @@ def test_list_year_refines_a_coarse_wikidata_birth(birth, precision, fallback, e
 def test_coarse_death_year_is_never_refined():
     # Margherita Galeotti: P570 "20th century" (stored as 2000). Her article says
     # "after 1912"; the list's 1912 is a floruit, and would make her PD too early.
-    ent = entity(births=[time_claim(1867, precision=9)], deaths=[time_claim(2000, precision=7)])
+    death = time_claim(2000, precision=7)
+    death["qualifiers"] = {"P1319": [time_snak(1912)]}
+    ent = entity(births=[time_claim(1867, precision=9)], deaths=[death])
     years = apply_year_fallbacks(
         enrich_from_entity(ent), ent["claims"], fallback_birth=1867, fallback_death=1912, refine_birth=True
     )
     assert (years["death_year"], years["qa_flags"]) == (2000, "death_imprecise|implausible_lifespan")
+
+
+@pytest.mark.parametrize("snaktype, upper", [
+    ("value", []),
+    ("somevalue", []),
+    ("value", [{"snaktype": "somevalue"}]),
+    ("somevalue", [{"snaktype": "novalue"}]),
+    ("value", [{"snaktype": "value", "datavalue": None}]),
+    ("somevalue", [{"snaktype": "value", "datavalue": {"value": {"time": "invalid"}}}]),
+    ("value", [time_snak(0)]),
+])
+def test_unbounded_death_withholds_date_and_blocks_fallback(snaktype, upper):
+    death = time_claim(1940, snaktype=snaktype)
+    death["qualifiers"] = {"P1319": [time_snak(1940)], "P1326": upper}
+    ent = entity(births=[time_claim(1880, precision=11)], deaths=[death])
+    result = enrich_from_entity(ent)
+    assert result["death_year"] is None
+    assert result["death_date"] is None
+    assert apply_year_fallbacks(result, ent["claims"], fallback_birth=None, fallback_death=1941) == {
+        "birth_year": 1880, "death_year": None, "date_precision": "day", "qa_flags": "death_imprecise",
+    }
+
+
+@pytest.mark.parametrize("snaktype, expected_year, expected_flag", [
+    ("somevalue", None, "death_imprecise"),
+    ("novalue", 1940, ""),
+])
+def test_only_value_and_somevalue_earliest_qualifiers_assert_a_lower_bound(
+    snaktype, expected_year, expected_flag,
+):
+    death = time_claim(1940)
+    death["qualifiers"] = {"P1319": [{"snaktype": snaktype}]}
+    ent = entity(deaths=[death])
+    result = enrich_from_entity(ent)
+    assert result["death_year"] == expected_year
+    assert result["date_precision"] == ("unknown" if expected_year is None else "year")
+    assert result["qa_flags"] == expected_flag
+
+
+@pytest.mark.parametrize("year, precision, earliest, latest, expected", [
+    (1940, 11, [], [time_snak(1949), time_snak(1945)], ("1949", 1949, "year")),
+    (1940, 11, [time_snak(1940)], [time_snak(1939)], ("1940-01-01", 1940, "day")),
+    (1940, 9, [time_snak(1955, precision=8)], [time_snak(1951)], ("1951", 1951, "year")),
+    (1940, 9, [time_snak(2000, precision=7)], [time_snak(1955, precision=8)], ("1959", 1959, "year")),
+    (1940, 7, [time_snak(1940)], [time_snak(2001)], ("2001", 2001, "century")),
+    (0, 9, [time_snak(1910)], [time_snak(1940)], ("1940", 1940, "year")),
+])
+def test_death_uses_conservative_upper_bound(year, precision, earliest, latest, expected):
+    death = time_claim(year, precision=precision)
+    death["qualifiers"] = {"P1319": earliest, "P1326": latest}
+    result = enrich_from_entity(entity(deaths=[death]))
+    assert (result["death_date"], result["death_year"], result["date_precision"]) == expected
+    assert result["qa_flags"] == "death_imprecise"
+
+
+@pytest.mark.parametrize("year, precision, earliest, latest", [
+    (1940, 9, [time_snak(1930), time_snak(1951)], [time_snak(1950)]),
+    (1940, 7, [time_snak(2005, precision=7)], []),
+    (0, 8, [time_snak(1910)], []),
+])
+def test_contradictory_lower_bound_or_coarse_date_without_a_year_blocks_fallback(
+    year, precision, earliest, latest,
+):
+    death = time_claim(year, precision=precision)
+    death["qualifiers"] = {"P1319": earliest, "P1326": latest}
+    ent = entity(deaths=[death])
+    result = enrich_from_entity(ent)
+    assert (result["death_date"], result["death_year"]) == (None, None)
+    assert apply_year_fallbacks(result, ent["claims"], fallback_birth=None, fallback_death=1941) == {
+        "birth_year": None, "death_year": None, "date_precision": "unknown", "qa_flags": "death_imprecise",
+    }
+
+
+@pytest.mark.parametrize("latest", [[], [time_snak(1944)]])
+def test_somevalue_death_without_an_unbounded_lower_bound_allows_fallback(latest):
+    death = time_claim(1940, snaktype="somevalue")
+    death["qualifiers"] = {"P1319": [time_snak(1940)] if latest else [], "P1326": latest}
+    ent = entity(deaths=[death])
+    result = enrich_from_entity(ent)
+    assert (result["death_year"], result["qa_flags"]) == (None, "")
+    years = apply_year_fallbacks(result, ent["claims"], fallback_birth=None, fallback_death=1944)
+    assert (years["death_year"], years["qa_flags"]) == (1944, "death_from_list")
+
+
+@pytest.mark.parametrize("unbounded_rank, exact_rank, expected_year, flags", [
+    ("preferred", "normal", None, "death_imprecise"),
+    ("normal", "preferred", 1941, ""),
+    ("deprecated", "normal", 1941, ""),
+    ("preferred", "preferred", None, "death_rank_conflict|death_imprecise"),
+    ("normal", "normal", None, "death_rank_conflict|death_imprecise"),
+])
+@pytest.mark.parametrize("unbounded_first", [False, True])
+@pytest.mark.parametrize("snaktype", ["value", "somevalue"])
+def test_unbounded_death_participates_in_rank_selection(
+    unbounded_rank, exact_rank, expected_year, flags, unbounded_first, snaktype,
+):
+    unbounded = time_claim(1940, rank=unbounded_rank, snaktype=snaktype)
+    unbounded["qualifiers"] = {"P1319": [time_snak(1940)]}
+    exact = time_claim(1941, rank=exact_rank)
+    ent = entity(deaths=[unbounded, exact] if unbounded_first else [exact, unbounded])
+    result = enrich_from_entity(ent)
+    assert result["death_date"] == ("1941" if expected_year else None)
+    years = apply_year_fallbacks(result, ent["claims"], fallback_birth=None, fallback_death=1942)
+    assert (years["death_year"], years["qa_flags"]) == (expected_year, flags)
+
+
+@pytest.mark.parametrize("snaktype, fallback, expected_year, expected_flags", [
+    ("value", 1945, 1945, "death_from_list"),
+    ("somevalue", 1945, 1945, "death_from_list"),
+    # A deprecated "after 1940" value claim still rejects an equal fallback year 1940.
+    ("value", 1940, None, ""),
+    ("somevalue", 1940, 1940, "death_from_list"),
+])
+def test_deprecated_unbounded_death_does_not_block_other_fallbacks_but_still_rejects_deprecated_year(
+    snaktype, fallback, expected_year, expected_flags,
+):
+    death = time_claim(1940, rank="deprecated", snaktype=snaktype)
+    death["qualifiers"] = {"P1319": [time_snak(1940)]}
+    ent = entity(deaths=[death])
+    years = apply_year_fallbacks(
+        enrich_from_entity(ent), ent["claims"], fallback_birth=None, fallback_death=fallback
+    )
+    assert (years["death_year"], years["qa_flags"]) == (expected_year, expected_flags)
+
+
+def test_birth_date_ignores_earliest_and_latest_qualifiers():
+    birth = time_claim(1880, precision=11)
+    birth["qualifiers"] = {"P1319": [time_snak(1880)], "P1326": [time_snak(1885)]}
+    result = enrich_from_entity(entity(births=[birth]))
+    assert (result["birth_date"], result["birth_year"], result["qa_flags"]) == ("1880-01-01", 1880, "")
 
 
 def test_coarse_birth_is_refined_only_on_request():
