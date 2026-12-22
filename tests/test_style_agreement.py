@@ -235,3 +235,75 @@ def test_build_three_way_shared_inputs_and_votes():
     # Q1 has three answers, Q2 two (Haiku abstained).
     assert c["alpha_styles"]["units"] == 2 and c["alpha_primary_period"]["units"] == 2
     assert "(viewer default)" in sa.render_three_way_markdown(report)
+
+
+def test_lenient_imslp_and_wikidata_in_vocab_and_sensitivity():
+    composers = pd.DataFrame(
+        [
+            {"composer_id": "Q1", "style_tags": "serialism", "style_tags_src": "wikidata"},
+            {"composer_id": "Q2", "style_tags": "", "style_tags_src": ""},
+            {"composer_id": "Q3", "style_tags": "", "style_tags_src": ""},
+        ]
+    )
+    works = pd.DataFrame(
+        [
+            {"composer_id": "Q1", "imslp_style": "Modern"},
+            {"composer_id": "Q2", "imslp_style": "Romantic"},
+        ]
+    )
+    haiku, sol, grok, neon = (
+        ("claude-haiku-5-5", "low"),
+        ("gpt-6.1-sol", "low"),
+        ("grok-4.7-low", ""),
+        ("gemini-4-neon", "xhigh"),
+    )
+
+    def mk(cid, lab, cond, pv, styles, period):
+        return {
+            "composer_id": cid,
+            "condition": cond,
+            "prompt_version": pv,
+            "model": lab[0],
+            "effort": lab[1],
+            "input_hash": f"{cid}-{pv}",
+            "styles": styles,
+            "primary_period": period,
+            "confidence": "high",
+        }
+
+    ledger = []
+    for cond, pv in (("closed", "style-v1"), ("grounded", "style-v2")):
+        # Q1: Neon emits serialism + modern (modern is outside the 13-slug Wikidata crosswalk)
+        ledger.extend([
+            mk("Q1", haiku, cond, pv, ["serialism"], "modern"),
+            mk("Q1", sol, cond, pv, ["serialism", "modern"], "modern"),
+            mk("Q1", grok, cond, pv, ["serialism"], "modern"),
+            mk("Q1", neon, cond, pv, ["serialism", "modern"], "modern"),
+            # Q2: late_romantic vs IMSLP Romantic tests lenient period scoring
+            mk("Q2", haiku, cond, pv, ["romantic"], "romantic"),
+            mk("Q2", sol, cond, pv, ["romantic"], "romantic"),
+            mk("Q2", grok, cond, pv, ["late_romantic"], "late_romantic"),
+            mk("Q2", neon, cond, pv, ["late_romantic"], "late_romantic"),
+            # Q3: tail composer (no IMSLP, no Wikidata)
+            mk("Q3", haiku, cond, pv, [], "unknown"),
+            mk("Q3", sol, cond, pv, ["modern"], "modern"),
+            mk("Q3", grok, cond, pv, ["modern"], "modern"),
+            mk("Q3", neon, cond, pv, ["modern"], "modern"),
+        ])
+
+    rep = sa.build_sensitivity(ledger, composers, works, ids=["Q1", "Q2", "Q3"], n_bootstrap=100, seed=7)
+    gr = next(c for c in rep["conditions"] if c["condition"] == "grounded@style-v2")
+    assert gr["n_shared"] == 3
+    neon_row = next(m for m in gr["per_labeller"] if m["model"] == "gemini-4-neon@xhigh")
+    # Raw precision on Q1 is 1/2 (modern not in Wikidata); in-13-vocab precision is 1/1.
+    assert neon_row["wikidata"]["micro_precision"] == pytest.approx(0.5)
+    assert neon_row["wikidata_in_vocab"]["micro_precision"] == pytest.approx(1.0)
+    assert neon_row["wikidata_in_vocab"]["tags_outside_wd_vocab"] == 1
+    # Exact IMSLP accuracy: Q1 hit, Q2 miss (late_romantic vs romantic) -> 0.5; lenient -> 1.0
+    assert neon_row["imslp_primary_period"]["accuracy"] == pytest.approx(0.5)
+    assert neon_row["imslp_primary_period"]["accuracy_lenient"] == pytest.approx(1.0)
+    assert neon_row["imslp_primary_period"]["late_romantic_share"] == pytest.approx(0.5)
+    md = sa.render_sensitivity_markdown(rep)
+    assert "4th-vendor / reasoning-tier" in md
+    assert "Q1" not in md and "Q2" not in md and "Q3" not in md
+
