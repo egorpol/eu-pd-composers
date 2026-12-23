@@ -118,6 +118,22 @@ def test_nonpolicy_rows_ignored_even_if_newer(tmp_path, change):
     assert out.llm_style_tags.tolist() == ["modern"]
 
 
+def test_newer_replicates_do_not_change_policy_replay(tmp_path):
+    primary = [label(labeller=0), label(labeller=1, replicate=None), label(labeller=2)]
+    source = composers("Q1", "replicate_only")
+    before = styles.load_ledger(ledger(tmp_path, primary))
+    expected, expected_counts = styles.apply_llm_styles(source, before)
+    replicates = [
+        label(cid, labeller, ["romantic"], "romantic", replicate=replicate, created_at="2026-10-30T00:00:00Z")
+        for cid in ("Q1", "replicate_only") for labeller in range(3) for replicate in (1, 2)
+    ]
+    after = styles.load_ledger(ledger(tmp_path, primary + replicates))
+    actual, counts = styles.apply_llm_styles(source, after)
+    assert after == before
+    pd.testing.assert_frame_equal(actual, expected)
+    assert counts == expected_counts
+
+
 def test_legacy_retirement_and_idempotency(tmp_path):
     source = composers("llm", "llm_old", "wikidata", "empty")
     source["style_tags"] = ["serialism", "romantic", "impressionism", ""]

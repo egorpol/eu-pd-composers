@@ -260,6 +260,82 @@ def test_ledger_resume_skip(tmp_path, monkeypatch):
     assert lsp.input_hash(rec, "style-v2") != h
 
 
+STYLE_PASS_ARGS = [
+    "llm_style_pass.py", "--dump", "r021", "--condition", "closed", "--backend", "codex",
+    "--model", "gpt-test", "--effort", "low",
+]
+
+
+@pytest.mark.parametrize("replicate", ["0", "-1"])
+def test_replicate_must_be_positive(monkeypatch, replicate):
+    monkeypatch.setattr("sys.argv", [*STYLE_PASS_ARGS, "--replicate", replicate])
+    monkeypatch.setattr(lsp, "dump_tsv_path", lambda *args: pytest.fail("dump read before validation"))
+    monkeypatch.setattr(lsp, "find_codex", lambda *args: pytest.fail("backend reached"))
+    with pytest.raises(SystemExit, match="--replicate must be a positive integer"):
+        lsp.main()
+
+
+def test_ledger_resume_isolates_replicate_namespaces(tmp_path):
+    labels = tmp_path / "style_labels.jsonl"
+    base = {"composer_id": "Q1", "condition": "closed", "model": "gpt-test", "effort": "low",
+            "prompt_version": "style-v1", "input_hash": "shared-hash"}
+    rows = [base, {**base, "replicate": None}, {**base, "replicate": 1}, {**base, "replicate": 2},
+            {**base, "composer_id": "Q2", "replicate": None},
+            {**base, "composer_id": "Q3", "replicate": "1"},
+            {**base, "composer_id": "Q4", "replicate": 2}]
+    lsp.append_jsonl(labels, rows)
+
+    tail = ("closed", "gpt-test", "low", "style-v1", "shared-hash")
+    assert lsp.load_ledger_keys(labels) == {("Q1", *tail), ("Q2", *tail)}
+    assert lsp.load_ledger_keys(labels, replicate=1) == {("Q1", *tail), ("Q3", *tail)}
+    assert lsp.load_ledger_keys(labels, replicate=2) == {("Q1", *tail), ("Q4", *tail)}
+    assert lsp.load_ledger_keys(labels, replicate=3) == set()
+
+
+def test_run_writes_and_resumes_only_in_its_draw(tmp_path, monkeypatch, capsys):
+    labels = tmp_path / "style_labels.jsonl"
+    runs = tmp_path / "runs.jsonl"
+    dump = tmp_path / "composers.tsv"
+    dump.write_text("composer_id\tname_display\nQ1\tComposer\n", encoding="utf-8")
+    monkeypatch.setattr(lsp, "LEDGER_DIR", tmp_path)
+    monkeypatch.setattr(lsp, "LABELS_PATH", labels)
+    monkeypatch.setattr(lsp, "RUNS_PATH", runs)
+    monkeypatch.setattr(lsp, "dump_tsv_path", lambda *args: dump)
+    monkeypatch.setattr(lsp, "find_codex", lambda explicit: "fake-codex")
+    monkeypatch.setattr(lsp, "cli_version_string", lambda *args: "fake-version")
+
+    def label_batch(batch, **kwargs):
+        assert [row["composer_id"] for row in batch] == ["Q1"]
+        return {"Q1": {"styles": ["modern"], "primary_period": "modern", "confidence": "high"}}, [], 0, {}
+
+    monkeypatch.setattr(lsp, "label_batch_with_split", label_batch)
+
+    def run_cli(*extra):
+        monkeypatch.setattr("sys.argv", [*STYLE_PASS_ARGS, *extra])
+        with pytest.raises(SystemExit) as exc:
+            lsp.main()
+        assert exc.value.code == 0
+        return capsys.readouterr().out
+
+    run_cli("--run-id", "baseline")
+    assert "selected=1 todo=1 skipped_resume=0" in run_cli("--replicate", "1", "--dry-run")
+    # A row in a second replicate with the exact same input hash must not skip the first replicate.
+    primary = json.loads(labels.read_text(encoding="utf-8"))
+    lsp.append_jsonl(labels, [{**primary, "replicate": 2}])
+    run_cli("--run-id", "rep1", "--replicate", "1")
+    assert "selected=1 todo=0 skipped_resume=1" in run_cli("--replicate", "1", "--dry-run")
+    assert "selected=1 todo=0 skipped_resume=1" in run_cli("--dry-run")
+
+    baseline, rep2, rep1 = map(json.loads, labels.read_text(encoding="utf-8").splitlines())
+    baseline_run, replicate_run = map(json.loads, runs.read_text(encoding="utf-8").splitlines())
+    assert "replicate" not in baseline and "replicate" not in baseline_run["args"]
+    assert rep1.keys() == baseline.keys() | {"replicate"}
+    assert rep1["input_hash"] == baseline["input_hash"] == rep2["input_hash"]
+    assert rep1["replicate"] == 1
+    assert replicate_run["args"] == {**baseline_run["args"], "replicate": 1}
+    assert replicate_run["counts"]["labelled"] == 1
+
+
 def test_scrub_child_env_drops_appimage_leaks(monkeypatch):
     env = {
         "PATH": "/tmp/.mount_CursorApp/usr/bin:/usr/bin:/bin",

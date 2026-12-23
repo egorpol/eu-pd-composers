@@ -9,7 +9,7 @@ committed ledger into the dump's four `llm_style_*` columns.
 
 | File | Role |
 |---|---|
-| `style_labels.jsonl` | One JSON object per line: one `(composer, condition, model)` decision |
+| `style_labels.jsonl` | One JSON object per line for each composer, condition, labeller and draw |
 | `runs.jsonl` | One JSON object per labelling run (args, CLI version, counts, failures) |
 | `pilot_ids.txt` | Deterministic ~100-composer pilot sample (`scripts/pilot_sample.py`) |
 | `sensitivity_ids.txt` | Deterministic 500-composer stratified sensitivity & replicate sample (`scripts/sensitivity_sample.py`) |
@@ -34,6 +34,7 @@ committed ledger into the dump's four `llm_style_*` columns.
 | `run_id` | Run that produced this line |
 | `batch_id` | Batch within the run |
 | `created_at` | UTC timestamp |
+| `replicate` | Optional positive integer draw number. Omitted on primary rows |
 
 Provenance for agreement: compare ledger `styles` / `primary_period` to dump
 Wikidata `style_tags` (`style_tags_src=wikidata`) and to IMSLP work periods
@@ -51,7 +52,7 @@ prompts and sensitivity runs remain research records. Policy constants live in
 `scripts/apply_llm_styles.py`; [docs/LLM_STYLES.md](../../docs/LLM_STYLES.md)
 compares the three labellers.
 
-The latest `created_at` per composer/labeller wins (later line for ties), even
+Replay ignores replicate rows. The latest `created_at` per composer/labeller wins (later line for ties), even
 when `input_hash` differs. Consensus is the styles shared by the first two, in Codex
 order; the primary period is kept only when both agree and it is not `unknown`.
 Votes retain disagreement and empty-list abstention. `llm_style_src` is set
@@ -68,6 +69,25 @@ already contains a line with the same:
 
 Changing the input record (e.g. a refreshed Wikipedia lead) changes
 `input_hash` and therefore re-labels. Changing `prompt_version` likewise.
+
+## Test–retest replicates
+
+Pass `--replicate N` to `scripts/llm_style_pass.py` to run a separate draw on
+`data/llm_ledger/sensitivity_ids.txt`. Each positive integer has its own resume
+scope. Primary rows share the baseline scope, including any rows with
+`"replicate": null`. The runner adds `"replicate": N` to each replicate label
+and to the corresponding `args` in `runs.jsonl`. Primary output keeps the
+existing schema.
+
+The default agreement report, `--three-way`, `--sensitivity`, `apply_llm_styles.py`,
+and `gold_set.py` use primary rows only. Use `--replicates` to compare baseline and
+replicate draws on matching input hashes, with aggregate output in Markdown and
+optional JSON.
+
+```sh
+python scripts/style_agreement.py --dump r021 --replicates \
+  --ids data/llm_ledger/sensitivity_ids.txt
+```
 
 ## Related scripts
 

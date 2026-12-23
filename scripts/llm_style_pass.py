@@ -172,8 +172,10 @@ def build_input_record(row: Any, *, condition: str, lead: Optional[str] = None) 
     return record
 
 
-def load_ledger_keys(path: Path) -> set[tuple[str, str, str, str, str, str]]:
-    """Resume keys: (composer_id, condition, model, effort, prompt_version, input_hash)."""
+def load_ledger_keys(
+    path: Path, *, replicate: int | None = None
+) -> set[tuple[str, str, str, str, str, str]]:
+    """Resume keys for one draw: (composer_id, condition, model, effort, prompt_version, input_hash)."""
     keys: set[tuple[str, str, str, str, str, str]] = set()
     if not path.exists():
         return keys
@@ -184,6 +186,18 @@ def load_ledger_keys(path: Path) -> set[tuple[str, str, str, str, str, str]]:
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        slot = obj.get("replicate")
+        if slot is None:
+            parsed_slot: int | None = None
+        elif isinstance(slot, bool):
+            continue
+        else:
+            try:
+                parsed_slot = int(slot)
+            except (TypeError, ValueError):
+                continue
+        if parsed_slot != replicate:
             continue
         keys.add(
             (
@@ -721,6 +735,10 @@ def prepare_records(
 
 
 def run(args: argparse.Namespace) -> int:
+    replicate = getattr(args, "replicate", None)
+    if replicate is not None and replicate <= 0:
+        raise SystemExit("--replicate must be a positive integer")
+    replicate_metadata = {"replicate": replicate} if replicate is not None else {}
     effort = args.effort if args.effort is not None else ""
     if args.backend == "codex" and not effort:
         raise SystemExit("--effort is required for the codex backend")
@@ -742,7 +760,7 @@ def run(args: argparse.Namespace) -> int:
             print(f"  ... and {len(missing_leads) - 20} more")
 
     LEDGER_DIR.mkdir(parents=True, exist_ok=True)
-    existing = load_ledger_keys(LABELS_PATH)
+    existing = load_ledger_keys(LABELS_PATH, replicate=replicate)
     prompt_version = PROMPT_VERSIONS[args.condition]
     todo: list[dict[str, Any]] = []
     skipped = 0
@@ -840,6 +858,7 @@ def run(args: argparse.Namespace) -> int:
                     "run_id": run_id,
                     "batch_id": batch_id,
                     "created_at": created,
+                    **replicate_metadata,
                 }
             )
         if rows_out:
@@ -866,6 +885,7 @@ def run(args: argparse.Namespace) -> int:
             "limit": args.limit,
             "batch_size": batch_size,
             "prompt_version": prompt_version,
+            **replicate_metadata,
         },
         "backend_cli_version": version,
         "model": args.model,
@@ -907,6 +927,7 @@ def main() -> None:
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=40)
     p.add_argument("--run-id", default=None)
+    p.add_argument("--replicate", type=int, default=None, help="Positive replicate number for an independent draw")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--codex", default=None, help="Path to codex binary")
     p.add_argument("--cursor-agent", default=None, help="Path to cursor-agent binary")

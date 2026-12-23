@@ -67,6 +67,8 @@ def load_ledger(path: Path) -> dict[tuple[str, str, str, str], dict[str, Any]]:
         if not line.strip():
             continue
         row = json.loads(line)
+        if row.get("replicate") is not None:
+            continue
         identity = (row.get("backend"), row.get("model"), row.get("effort"))
         if (row.get("condition") != POLICY_CONDITION
                 or row.get("prompt_version") != POLICY_PROMPT_VERSION or identity not in labellers):
