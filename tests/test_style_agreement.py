@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 import pytest
 
@@ -307,3 +309,172 @@ def test_lenient_imslp_and_wikidata_in_vocab_and_sensitivity():
     assert "4th-vendor / reasoning-tier" in md
     assert "Q1" not in md and "Q2" not in md and "Q3" not in md
 
+
+@pytest.fixture
+def replicate_fixture():
+    ids = [f"Q90817265{i}" for i in range(6)]
+    wd, imslp_r, imslp_b, tail, changed, outside = ids
+    composers = pd.DataFrame([
+        {"composer_id": cid, "name_display": f"Blind Composer {i}",
+         "style_tags": "serialism" if cid == wd else "", "style_tags_src": "wikidata" if cid == wd else ""}
+        for i, cid in enumerate(ids)
+    ])
+    works = pd.DataFrame({"composer_id": [wd, imslp_r, imslp_b], "imslp_style": ["Modern", "Romantic", "Baroque"]})
+
+    def row(cid, labeller, tags, period, **changes):
+        model, _, effort = labeller.partition("@")
+        return {"composer_id": cid, "name_display": composers.loc[ids.index(cid), "name_display"],
+                "condition": "grounded", "prompt_version": "style-v2", "model": model, "effort": effort,
+                "input_hash": f"{cid}-input", "styles": tags, "primary_period": period, "confidence": "high",
+                "created_at": "2026-10-28T01:00:00Z", **changes}
+
+    sol, grok = sa.VIEWER_CONSENSUS
+    haiku, neon = sa.FOUR_WAY_LABELLERS[0], sa.FOUR_WAY_LABELLERS[-1]
+    baseline = [
+        row(wd, sol, ["serialism", "modern"], "modern", created_at="2026-10-28T02:00:00+02:00"),
+        row(imslp_r, sol, ["romantic"], "romantic", replicate=None),
+        row(imslp_b, sol, ["baroque"], "baroque"), row(tail, sol, [], "modern", confidence="low"),
+        row(changed, sol, ["modern"], "modern"),
+        row(outside, sol, ["historicism"], "romantic", created_at="2020-01-01T00:00:00Z"),
+        row(wd, grok, ["serialism", "modern"], "modern"), row(imslp_r, grok, ["romantic"], "romantic"),
+        row(imslp_b, grok, ["baroque"], "baroque"), row(tail, grok, ["serialism"], "modern"),
+        row(changed, grok, ["modern"], "modern"), row(outside, grok, ["historicism"], "romantic"),
+        row(wd, haiku, ["serialism"], "modern"), row(changed, haiku, ["modern"], "modern"),
+        row(wd, neon, ["serialism"], "modern"), row(changed, neon, ["modern"], "modern", input_hash="other"),
+        row(wd, "unrelated-baseline", ["serialism"], "modern"),
+    ]
+    draw = {"replicate": 1, "created_at": "2026-12-22T07:00:00Z"}
+    replicates = [
+        # The last row for this composer wins even when its timestamp is earlier.
+        row(wd, sol, ["STALE_STYLE"], "baroque", replicate=1, created_at="2027-01-01T00:00:00Z", input_hash="stale"),
+        row(wd, sol, ["serialism"], "modern", replicate=1, created_at="2026-12-22T06:00:00Z"),
+        row(imslp_r, sol, ["romantic"], "late_romantic", confidence="medium", **draw),
+        row(imslp_b, sol, [], "unknown", confidence="low", **draw),
+        row(tail, sol, [], "modern", confidence="low", **draw),
+        row(changed, sol, ["PRIVATE_STYLE"], "PRIVATE_PERIOD", input_hash="changed-input", **draw),
+        row(outside, sol, ["PRIVATE_STYLE"], "PRIVATE_PERIOD", replicate=1, created_at="2020-01-01T00:00:00Z"),
+        row(wd, grok, ["serialism"], "modern", **{**draw, "replicate": "1"}),
+        row(imslp_r, grok, ["romantic"], "late_romantic", **draw),
+        row(imslp_b, grok, ["baroque"], "baroque", **draw), row(tail, grok, ["serialism"], "baroque", **draw),
+        row(changed, grok, ["modern"], "modern", **draw), row(outside, grok, ["PRIVATE_STYLE"], "PRIVATE_PERIOD", **draw),
+        row(wd, sol, ["serialism"], "modern", replicate=2, created_at=None),
+        row(wd, "replicate-only", ["serialism"], "modern", condition="closed", prompt_version="style-v1", replicate=3),
+        row(wd, "replicate-only", ["serialism"], "modern", condition="closed", prompt_version="style-v1", replicate=1),
+    ]
+    return baseline, replicates, composers, works, ids[:-1]
+
+
+def test_existing_reports_ignore_replicates(replicate_fixture):
+    baseline, replicates, composers, works, ids = replicate_fixture
+    mixed = baseline + replicates
+    assert sa.group_ledger(mixed) == sa.group_ledger(baseline)
+    sol = (sa.VIEWER_CONSENSUS[0], "grounded@style-v2")
+    assert sa.group_ledger(mixed, replicate=1)[sol][ids[0]]["styles"] == ["serialism"]
+    assert sa.group_ledger(mixed, replicate=2)[sol].keys() == {ids[0]}
+    assert len(sa.group_ledger(mixed, replicate=1)) == 3
+
+    for build, render, kwargs in (
+        (sa.build_report, sa.render_markdown, {}),
+        (sa.build_three_way, sa.render_three_way_markdown, {}),
+        (sa.build_sensitivity, sa.render_sensitivity_markdown, {"ids": ids, "n_bootstrap": 10}),
+    ):
+        before = build(baseline, composers, works, **kwargs)
+        after = build(mixed, composers, works, **kwargs)
+        assert json.dumps(after) == json.dumps(before)
+        assert render(after) == render(before)
+
+
+def test_build_replicates_and_render_aggregate_stability(replicate_fixture):
+    baseline, replicates, composers, works, ids = replicate_fixture
+    report = sa.build_replicates(baseline + replicates, composers, works, ids=ids, n_bootstrap=20, seed=7)
+    pairs = {(p["labeller"], p["draw_a"], p["draw_b"]): p for p in report["replicate_pairs"]}
+    sol, grok = sa.VIEWER_CONSENSUS
+    assert set(pairs) == {(sol, "baseline", "rep1"), (sol, "baseline", "rep2"), (sol, "rep1", "rep2"),
+                          (grok, "baseline", "rep1"), ("replicate-only", "rep1", "rep3")}
+    assert pairs[(sol, "baseline", "rep2")]["span_days"] is None
+    assert pairs[("replicate-only", "rep1", "rep3")]["comparison_kind"] == "replicate_vs_replicate"
+
+    p = pairs[(sol, "baseline", "rep1")]
+    assert p["comparison_kind"] == "baseline_vs_replicate"
+    assert (p["n_shared"], p["n_excluded_hash_mismatch"]) == (4, 1)
+    assert (p["started_a"], p["started_b"], p["span_days"]) == ("2026-10-28T00:00:00Z", "2026-12-22T06:00:00Z", 55.25)
+    assert (p["abstain_n_a"], p["abstain_n_b"], p["n_both_abstain_styles"], p["n_abstain_flips"]) == (0, 1, 1, 1)
+    assert (p["abstain_rate_a"], p["abstain_rate_b"], p["abstain_flip_rate"]) == (0, 0.25, 0.25)
+    assert (p["n_styles_labelled"], p["styles_units"], p["mean_jaccard_styles"], p["exact_style_set_match"]) == (3, 2, 0.5, 0.5)
+    assert p["exact_style_set_match_labelled"] == pytest.approx(1 / 3)
+    assert p["any_overlap_rate_labelled"] == pytest.approx(2 / 3)
+    assert (p["mean_tags_a"], p["mean_tags_b"]) == pytest.approx((4 / 3, 1))
+    assert p["alpha_styles_masi"] == pytest.approx(4 / 7)
+    assert p["alpha_styles_masi_incl_empty"] == pytest.approx(36 / 71)
+    assert (p["n_period_known"], p["exact_period_match_all"], p["exact_confidence_match"]) == (3, 0.5, 0.5)
+    assert p["exact_period_match"] == pytest.approx(2 / 3)
+    assert p["lenient_period_match"] == 1
+    assert p["cohens_kappa_primary_period"] == pytest.approx(2 / 5)
+    assert p["cohens_kappa_primary_period_lenient"] == 1
+    assert p["alpha_period"] == pytest.approx(4 / 9)
+
+    assert (p["wikidata_a"]["micro_f1"], p["wikidata_b"]["micro_f1"]) == pytest.approx((2 / 3, 1))
+    assert p["wikidata_in_vocab_a"]["micro_f1"] == p["wikidata_in_vocab_b"]["micro_f1"] == 1
+    assert p["bootstrap_wikidata_f1_diff"]["raw"] == pytest.approx({"n": 1, "diff": 1 / 3, "ci_low": 1 / 3, "ci_high": 1 / 3})
+    assert p["bootstrap_wikidata_f1_diff"]["in_vocab"]["diff"] == 0
+    assert (p["imslp_a"]["n"], p["imslp_a"]["accuracy"], p["imslp_b"]["n"], p["imslp_b"]["accuracy"]) == (3, 1, 2, 0.5)
+    assert p["imslp_b"]["accuracy_lenient"] == 1
+    assert {"confusion", "confusion_axis_note"}.isdisjoint(p["imslp_a"])
+    assert p["bootstrap_imslp_acc_diff"]["exact"]["n"] == 2
+    assert p["bootstrap_imslp_acc_diff"]["exact"]["diff"] == -0.5
+    assert p["bootstrap_imslp_acc_diff"]["lenient"]["diff"] == 0
+
+    wd, imslp, tail = p["strata"]
+    assert [(s["stratum"], s["n"]) for s in (wd, imslp, tail)] == [
+        ("Wikidata-styled", 1), ("IMSLP-period (non-Wikidata)", 2), ("Tail (no IMSLP, no Wikidata)", 1),
+    ]
+    assert (wd["mean_jaccard_styles"], imslp["mean_jaccard_styles"], tail["mean_jaccard_styles"]) == (0.5, 0.5, None)
+    assert (imslp["abstain_flip_rate"], imslp["exact_style_set_match"], tail["exact_style_set_match"]) == (0.5, 0.5, 1)
+    assert imslp["cohens_kappa_primary_period"] == 0
+    assert imslp["cohens_kappa_primary_period_lenient"] == 1
+
+    (consensus,) = report["consensus_pairs"]
+    assert (consensus["draw_a"], consensus["draw_b"], consensus["comparison_kind"]) == ("baseline", "rep1", "baseline_vs_replicate")
+    assert (consensus["n_shared"], consensus["coverage_a"], consensus["coverage_b"]) == (4, 0.75, 0.5)
+    assert (consensus["n_coverage_flips"], consensus["coverage_flip_rate"], consensus["n_both_abstain_styles"]) == (1, 0.25, 1)
+    assert (consensus["n_styles_labelled"], consensus["styles_units"], consensus["mean_jaccard_styles"]) == (3, 2, 0.5)
+    assert consensus["exact_style_set_match"] == 0.5
+    assert consensus["alpha_styles_masi"] == pytest.approx(4 / 7)
+    assert (consensus["period_coverage_a"], consensus["period_coverage_b"], consensus["n_period_known"]) == (1, 0.5, 2)
+    assert consensus["exact_period_match"] == 0.5
+    assert consensus["cohens_kappa_primary_period"] == pytest.approx(1 / 3)
+    assert consensus["cohens_kappa_primary_period_lenient"] == 1
+    assert consensus["bootstrap_wikidata_f1_diff"] == p["bootstrap_wikidata_f1_diff"]
+
+    within = [row for row in report["signal_vs_noise"] if row["kind"] == "within_model"]
+    cross = [row for row in report["signal_vs_noise"] if row["kind"] == "cross_model"]
+    assert len(within) == len(pairs) and len(cross) == 6
+    assert {lab for row in cross for lab in (row["model_a"], row["model_b"])} == set(sa.FOUR_WAY_LABELLERS)
+    assert all(row["condition"] == "grounded@style-v2" and row["draw_a"] == row["draw_b"] == "baseline" for row in cross)
+    sol_grok = next(row for row in cross if (row["model_a"], row["model_b"]) == (sol, grok))
+    assert (sol_grok["n"], sol_grok["mean_jaccard_styles"], sol_grok["exact_style_set_match"]) == (5, 0.8, 0.8)
+    assert sol_grok["alpha_styles_masi"] == sol_grok["cohens_kappa_primary_period"] == 1
+
+    markdown = sa.render_replicates_markdown(report)
+    for heading in ("Coverage, abstention and timing", "Style stability", "Period and confidence stability",
+                    "Pre-LLM structural strata", "Viewer consensus stability", "Wikidata style agreement",
+                    "IMSLP period agreement", "Paired bootstrap differences", "Signal vs. noise"):
+        assert heading in markdown
+    assert "No source is ground truth" in markdown and "Longitudinal comparisons" in markdown
+    for output in (json.dumps(report), markdown):
+        for value in (*composers.composer_id, *composers.name_display, "composer_id", "PRIVATE_STYLE",
+                      "PRIVATE_PERIOD", "STALE_STYLE", "changed-input", '"primary_period":', '"styles":'):
+            assert value not in output
+
+
+def test_empty_replicate_report_and_empty_id_filter(replicate_fixture):
+    baseline, replicates, composers, works, _ = replicate_fixture
+    report = sa.build_replicates(baseline, composers, works)
+    assert report["replicate_pairs"] == report["consensus_pairs"] == report["signal_vs_noise"] == []
+    assert "No comparable replicate draws found." in sa.render_replicates_markdown(report)
+
+    report = sa.build_replicates(baseline + replicates, composers, works, ids=[])
+    assert report["replicate_pairs"]
+    assert all(p["n_shared"] == p["n_excluded_hash_mismatch"] == 0 for p in report["replicate_pairs"])
+    assert all(p["mean_jaccard_styles"] is p["exact_period_match_all"] is None for p in report["replicate_pairs"])
+    assert all(row["kind"] == "within_model" for row in report["signal_vs_noise"])

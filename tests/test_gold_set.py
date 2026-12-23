@@ -998,6 +998,16 @@ def test_run_score_three_model_voting_and_wiki_split_for_r020_and_r021(tmp_path,
         entries.append({"composer_id": cid, "backend": "codex", "model": "gpt-6.1-sol", "effort": "medium",
                         "condition": "grounded", "prompt_version": "style-v2", "styles": ["baroque"],
                         "primary_period": "baroque", "created_at": "2026-10-28T00:00:00Z"})
+    # Newer test-retest replicate rows must NEVER overwrite primary production labels in gold scoring.
+    for cid in composers["composer_id"]:
+        for backend, model, effort in (
+            ("codex", "gpt-6.1-sol", "low"),
+            ("cursor", "grok-4.7-low", ""),
+            ("claude", "claude-haiku-5-5", "low"),
+        ):
+            entries.append({"composer_id": cid, "backend": backend, "model": model, "effort": effort,
+                            "condition": "grounded", "prompt_version": "style-v2", "styles": ["baroque"],
+                            "primary_period": "baroque", "created_at": "2026-12-23T00:00:00Z", "replicate": 1})
     ledger_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
     monkeypatch.setattr(gs, "LEDGER_PATH", ledger_path)
 

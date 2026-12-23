@@ -14,6 +14,8 @@ import json
 import random
 import sys
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -221,16 +223,38 @@ def wikidata_styles(row: pd.Series) -> set[str]:
     return out
 
 
-def group_ledger(ledger: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, dict[str, Any]]]:
-    """(labeller, condition@prompt_version) → composer_id → row; the last line per composer wins."""
+_INVALID_REPLICATE = -1
+
+
+def _replicate_id(row: dict[str, Any]) -> int | None:
+    slot = row.get("replicate")
+    if slot is None:
+        return None
+    if isinstance(slot, bool):
+        return _INVALID_REPLICATE
+    try:
+        return int(slot)
+    except (TypeError, ValueError):
+        return _INVALID_REPLICATE
+
+
+def _labeller_condition(row: dict[str, Any]) -> tuple[str, str]:
+    condition = f"{row.get('condition', '')}@{row.get('prompt_version', '')}"
+    # Efforts can share one model id, so the effort is part of the labeller's name.
+    model = str(row.get("model", ""))
+    if row.get("effort"):
+        model = f"{model}@{row['effort']}"
+    return model, condition
+
+
+def group_ledger(
+    ledger: list[dict[str, Any]], *, replicate: int | None = None
+) -> dict[tuple[str, str], dict[str, dict[str, Any]]]:
+    """Group a single draw by labeller, condition and composer. The last line wins."""
     groups: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
     for row in ledger:
-        cond = f"{row.get('condition', '')}@{row.get('prompt_version', '')}"
-        # Codex efforts share one model id, so the effort is part of the labeller's name.
-        model = str(row.get("model", ""))
-        if row.get("effort"):
-            model = f"{model}@{row['effort']}"
-        groups[(model, cond)][str(row.get("composer_id", ""))] = row
+        if _replicate_id(row) == replicate:
+            groups[_labeller_condition(row)][str(row.get("composer_id", ""))] = row
     return groups
 
 
@@ -497,7 +521,7 @@ def build_report(
 
     return {
         "disclaimer": DISCLAIMER,
-        "ledger_rows": len(ledger),
+        "ledger_rows": sum(row.get("replicate") is None for row in ledger),
         "per_model_condition": per_mc,
         "inter_model": inter_model,
         "closed_vs_grounded": closed_vs_grounded,
@@ -842,6 +866,16 @@ def render_three_way_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _structural_strata(
+    shared: list[str], wd_refs: dict[str, set[str]], imslp_dom: dict[str, set[str]]
+) -> dict[str, list[str]]:
+    return {
+        "Wikidata-styled": [c for c in shared if wd_refs.get(c)],
+        "IMSLP-period (non-Wikidata)": [c for c in shared if imslp_dom.get(c) and not wd_refs.get(c)],
+        "Tail (no IMSLP, no Wikidata)": [c for c in shared if not imslp_dom.get(c) and not wd_refs.get(c)],
+    }
+
+
 def build_sensitivity(
     ledger: list[dict[str, Any]],
     composers: pd.DataFrame,
@@ -1042,14 +1076,8 @@ def build_sensitivity(
                 )
 
         # Pre-LLM structural stratum breakdown (never per-composer)
-        wd_set = set(wd_refs)
-        strata_map = {
-            "Wikidata-styled": sorted(wd_set),
-            "IMSLP-period (non-Wikidata)": [c for c in shared if imslp_dom.get(c) and c not in wd_set],
-            "Tail (no IMSLP, no Wikidata)": [c for c in shared if not imslp_dom.get(c) and c not in wd_set],
-        }
         strata_out: list[dict[str, Any]] = []
-        for sname, scids in strata_map.items():
+        for sname, scids in _structural_strata(shared, wd_refs, imslp_dom).items():
             if not scids:
                 continue
             abstain_by_model = {
@@ -1328,11 +1356,492 @@ def render_sensitivity_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+LabelRows = dict[str, dict[str, Any]]
+DrawRows = dict[int | None, LabelRows]
+SIGNAL_METRICS = (
+    "mean_jaccard_styles", "exact_style_set_match", "cohens_kappa_primary_period",
+    "cohens_kappa_primary_period_lenient", "alpha_styles_masi",
+)
+
+
+def _shared_inputs(*draws: LabelRows) -> tuple[list[str], int]:
+    overlap = set.intersection(*(set(draw) for draw in draws))
+    shared = sorted(cid for cid in overlap if len({draw[cid].get("input_hash") for draw in draws}) == 1)
+    return shared, len(overlap) - len(shared)
+
+
+def _draw_pairs(slots: Iterable[int | None]) -> Iterable[tuple[int | None, int | None]]:
+    return combinations(sorted(slots, key=lambda slot: slot or 0), 2)
+
+
+def _draw_labels(a: int | None, b: int | None) -> dict[str, str]:
+    return {
+        "draw_a": "baseline" if a is None else f"rep{a}",
+        "draw_b": f"rep{b}",
+        "comparison_kind": "baseline_vs_replicate" if a is None else "replicate_vs_replicate",
+    }
+
+
+def _draw_start(rows: LabelRows) -> datetime | None:
+    timestamps = []
+    for row in rows.values():
+        stamp = row.get("created_at")
+        if isinstance(stamp, str):
+            try:
+                parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            timestamps.append(parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed)
+    return min(timestamps).astimezone(timezone.utc) if timestamps else None
+
+
+def _fraction(count: float, total: int) -> float | None:
+    return count / total if total else None
+
+
+def _styles(rows: LabelRows) -> dict[str, set[str]]:
+    return {cid: set(row.get("styles") or []) for cid, row in rows.items()}
+
+
+def _style_stability(
+    a: dict[str, set[str]], b: dict[str, set[str]], *, include_empty_alpha: bool = False
+) -> dict[str, Any]:
+    pairs = [(sa, b[cid]) for cid, sa in a.items()]
+    labelled = [(sa, sb) for sa, sb in pairs if sa or sb]
+    units = [[frozenset(sa), frozenset(sb)] for sa, sb in labelled if sa and sb]
+    exact_labelled = sum(sa == sb for sa, sb in labelled)
+    both_empty = len(pairs) - len(labelled)
+    sizes_a = [len(sa) for sa in a.values() if sa]
+    sizes_b = [len(sb) for sb in b.values() if sb]
+    result = {
+        "n_both_abstain_styles": both_empty,
+        "n_styles_labelled": len(labelled),
+        "mean_jaccard_styles": _fraction(sum(jaccard(sa, sb) for sa, sb in labelled), len(labelled)),
+        "exact_style_set_match": _fraction(exact_labelled + both_empty, len(pairs)),
+        "exact_style_set_match_labelled": _fraction(exact_labelled, len(labelled)),
+        "any_overlap_rate_labelled": _fraction(sum(bool(sa & sb) for sa, sb in labelled), len(labelled)),
+        "mean_tags_a": _fraction(sum(sizes_a), len(sizes_a)),
+        "mean_tags_b": _fraction(sum(sizes_b), len(sizes_b)),
+        "alpha_styles_masi": krippendorff_alpha(units, masi_distance),
+        "styles_units": len(units),
+    }
+    if include_empty_alpha:
+        all_units = [[frozenset(sa), frozenset(sb)] for sa, sb in pairs]
+        result["alpha_styles_masi_incl_empty"] = krippendorff_alpha(all_units, masi_distance)
+    return result
+
+
+def _period(row: dict[str, Any]) -> str:
+    return str(row.get("primary_period") or "unknown")
+
+
+def _period_stability(a: LabelRows, b: LabelRows) -> dict[str, Any]:
+    pairs = [(_period(row), _period(b[cid])) for cid, row in a.items()]
+    known = [(pa, pb) for pa, pb in pairs if "unknown" not in (pa, pb)]
+    lenient = [(lenient_period(pa), lenient_period(pb)) for pa, pb in known]
+    return {
+        "n_period_known": len(known),
+        "exact_period_match": _fraction(sum(pa == pb for pa, pb in known), len(known)),
+        "lenient_period_match": _fraction(sum(pa == pb for pa, pb in lenient), len(known)),
+        "exact_period_match_all": _fraction(sum(pa == pb for pa, pb in pairs), len(pairs)),
+        "cohens_kappa_primary_period": cohens_kappa(known),
+        "cohens_kappa_primary_period_lenient": cohens_kappa(lenient),
+        "alpha_period": krippendorff_alpha(known),
+    }
+
+
+def _abstention_stability(a: LabelRows, b: LabelRows) -> dict[str, Any]:
+    pairs = [(is_abstain(row), is_abstain(b[cid])) for cid, row in a.items()]
+    n = len(pairs)
+    n_a = sum(aa for aa, _ in pairs)
+    n_b = sum(ab for _, ab in pairs)
+    flips = sum(aa != ab for aa, ab in pairs)
+    return {
+        "abstain_n_a": n_a, "abstain_rate_a": _fraction(n_a, n),
+        "abstain_n_b": n_b, "abstain_rate_b": _fraction(n_b, n),
+        "n_abstain_flips": flips, "abstain_flip_rate": _fraction(flips, n),
+    }
+
+
+def _replicate_wikidata(
+    a: dict[str, set[str]], b: dict[str, set[str]], by_cid: pd.DataFrame,
+    wd_refs: dict[str, set[str]], *, n_bootstrap: int, seed: int,
+) -> dict[str, Any]:
+    refs = {cid: wd_refs[cid] for cid in a if cid in wd_refs}
+    in_vocab_a = {cid: a[cid] & WIKIDATA_VOCAB for cid in refs}
+    in_vocab_b = {cid: b[cid] & WIKIDATA_VOCAB for cid in refs}
+    return {
+        "wikidata_a": wikidata_scores(a, by_cid),
+        "wikidata_b": wikidata_scores(b, by_cid),
+        "wikidata_in_vocab_a": wikidata_scores(a, by_cid, restrict_vocab=WIKIDATA_VOCAB),
+        "wikidata_in_vocab_b": wikidata_scores(b, by_cid, restrict_vocab=WIKIDATA_VOCAB),
+        "bootstrap_wikidata_f1_diff": {
+            "raw": paired_bootstrap_f1_diff(b, a, refs, n_resamples=n_bootstrap, seed=seed),
+            "in_vocab": paired_bootstrap_f1_diff(in_vocab_b, in_vocab_a, refs, n_resamples=n_bootstrap, seed=seed),
+        },
+    }
+
+
+def _replicate_imslp(
+    a: LabelRows, b: LabelRows, imslp_dom: dict[str, set[str]], *, n_bootstrap: int, seed: int
+) -> dict[str, Any]:
+    answered = [(cid, _period(row), _period(b[cid])) for cid, row in a.items() if imslp_dom.get(cid)]
+    common = [(cid, pa, pb) for cid, pa, pb in answered if "unknown" not in (pa, pb)]
+    exact_a = [int(pa in imslp_dom[cid]) for cid, pa, _ in common]
+    exact_b = [int(pb in imslp_dom[cid]) for cid, _, pb in common]
+    lenient_a = [int(lenient_period(pa) in imslp_dom[cid]) for cid, pa, _ in common]
+    lenient_b = [int(lenient_period(pb) in imslp_dom[cid]) for cid, _, pb in common]
+    return {
+        "imslp_a": {k: v for k, v in imslp_period_scores(a, imslp_dom).items()
+                    if k not in {"confusion", "confusion_axis_note"}},
+        "imslp_b": {k: v for k, v in imslp_period_scores(b, imslp_dom).items()
+                    if k not in {"confusion", "confusion_axis_note"}},
+        "bootstrap_imslp_acc_diff": {
+            "exact": paired_bootstrap_acc_diff(exact_b, exact_a, n_resamples=n_bootstrap, seed=seed),
+            "lenient": paired_bootstrap_acc_diff(lenient_b, lenient_a, n_resamples=n_bootstrap, seed=seed),
+        },
+    }
+
+
+def _replicate_strata(
+    a: LabelRows, b: LabelRows, wd_refs: dict[str, set[str]], imslp_dom: dict[str, set[str]]
+) -> list[dict[str, Any]]:
+    strata = []
+    for name, ids in _structural_strata(list(a), wd_refs, imslp_dom).items():
+        rows_a, rows_b = ({cid: draw[cid] for cid in ids} for draw in (a, b))
+        styles = _style_stability(_styles(rows_a), _styles(rows_b))
+        periods = _period_stability(rows_a, rows_b)
+        strata.append({
+            "stratum": name,
+            "n": len(ids),
+            "abstain_flip_rate": _abstention_stability(rows_a, rows_b)["abstain_flip_rate"],
+            "mean_jaccard_styles": styles["mean_jaccard_styles"],
+            "exact_style_set_match": styles["exact_style_set_match"],
+            "cohens_kappa_primary_period": periods["cohens_kappa_primary_period"],
+            "cohens_kappa_primary_period_lenient": periods["cohens_kappa_primary_period_lenient"],
+        })
+    return strata
+
+
+def _replicate_pair(
+    a: LabelRows, b: LabelRows, by_cid: pd.DataFrame, wd_refs: dict[str, set[str]],
+    imslp_dom: dict[str, set[str]], *, n_bootstrap: int, seed: int,
+) -> dict[str, Any]:
+    shared, mismatched = _shared_inputs(a, b)
+    rows_a, rows_b = ({cid: draw[cid] for cid in shared} for draw in (a, b))
+    started_a, started_b = _draw_start(rows_a), _draw_start(rows_b)
+    styles_a, styles_b = _styles(rows_a), _styles(rows_b)
+    return {
+        "n_shared": len(shared),
+        "n_excluded_hash_mismatch": mismatched,
+        "started_a": started_a.isoformat().replace("+00:00", "Z") if started_a else None,
+        "started_b": started_b.isoformat().replace("+00:00", "Z") if started_b else None,
+        "span_days": (started_b - started_a).total_seconds() / 86400 if started_a and started_b else None,
+        **_abstention_stability(rows_a, rows_b),
+        **_style_stability(styles_a, styles_b, include_empty_alpha=True),
+        **_period_stability(rows_a, rows_b),
+        "exact_confidence_match": _fraction(
+            sum(rows_a[cid].get("confidence") == rows_b[cid].get("confidence") for cid in shared), len(shared)
+        ),
+        **_replicate_wikidata(styles_a, styles_b, by_cid, wd_refs, n_bootstrap=n_bootstrap, seed=seed),
+        **_replicate_imslp(rows_a, rows_b, imslp_dom, n_bootstrap=n_bootstrap, seed=seed),
+        "strata": _replicate_strata(rows_a, rows_b, wd_refs, imslp_dom),
+    }
+
+
+def _viewer_draw(sol: LabelRows, grok: LabelRows, shared: list[str]) -> LabelRows:
+    rows = {}
+    for cid in shared:
+        period = _period(sol[cid])
+        rows[cid] = {
+            "styles": vote([sol[cid], grok[cid]], 2),
+            "primary_period": period if period == _period(grok[cid]) else "unknown",
+        }
+    return rows
+
+
+def _consensus_replicate_pair(
+    sol_a: LabelRows, grok_a: LabelRows, sol_b: LabelRows, grok_b: LabelRows,
+    by_cid: pd.DataFrame, wd_refs: dict[str, set[str]], *, n_bootstrap: int, seed: int,
+) -> dict[str, Any]:
+    shared, _ = _shared_inputs(sol_a, grok_a, sol_b, grok_b)
+    n = len(shared)
+    a, b = _viewer_draw(sol_a, grok_a, shared), _viewer_draw(sol_b, grok_b, shared)
+    styles_a, styles_b = _styles(a), _styles(b)
+    flips = sum(bool(styles_a[cid]) != bool(styles_b[cid]) for cid in shared)
+    styles = _style_stability(styles_a, styles_b)
+    periods = _period_stability(a, b)
+    return {
+        "n_shared": n,
+        "coverage_a": _fraction(sum(map(bool, styles_a.values())), n),
+        "coverage_b": _fraction(sum(map(bool, styles_b.values())), n),
+        "n_coverage_flips": flips,
+        "coverage_flip_rate": _fraction(flips, n),
+        **{key: styles[key] for key in (
+            "n_both_abstain_styles", "n_styles_labelled", "mean_jaccard_styles",
+            "exact_style_set_match", "alpha_styles_masi", "styles_units",
+        )},
+        "period_coverage_a": _fraction(sum(_period(row) != "unknown" for row in a.values()), n),
+        "period_coverage_b": _fraction(sum(_period(row) != "unknown" for row in b.values()), n),
+        **{key: periods[key] for key in (
+            "n_period_known", "exact_period_match", "cohens_kappa_primary_period",
+            "cohens_kappa_primary_period_lenient",
+        )},
+        **_replicate_wikidata(styles_a, styles_b, by_cid, wd_refs, n_bootstrap=n_bootstrap, seed=seed),
+    }
+
+
+def _signal_vs_noise(
+    condition: str, models: dict[str, DrawRows], replicate_pairs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    comparisons = [
+        {"condition": condition, "kind": "within_model", "model_a": pair["labeller"], "model_b": pair["labeller"],
+         "draw_a": pair["draw_a"], "draw_b": pair["draw_b"], "n": pair["n_shared"],
+         **{key: pair[key] for key in SIGNAL_METRICS}}
+        for pair in replicate_pairs
+    ]
+    labellers = {p["labeller"] for p in replicate_pairs} | set(FOUR_WAY_LABELLERS)
+    baseline = {lab: models.get(lab, {}).get(None, {}) for lab in labellers}
+    for lab_a, lab_b in combinations(sorted(lab for lab, rows in baseline.items() if rows), 2):
+        shared, _ = _shared_inputs(baseline[lab_a], baseline[lab_b])
+        if not shared:
+            continue
+        a, b = ({cid: baseline[lab][cid] for cid in shared} for lab in (lab_a, lab_b))
+        metrics = {**_style_stability(_styles(a), _styles(b)), **_period_stability(a, b)}
+        comparisons.append({
+            "condition": condition, "kind": "cross_model", "model_a": lab_a, "model_b": lab_b,
+            "draw_a": "baseline", "draw_b": "baseline", "n": len(shared),
+            **{key: metrics[key] for key in SIGNAL_METRICS},
+        })
+    return comparisons
+
+
+def build_replicates(
+    ledger: list[dict[str, Any]], composers: pd.DataFrame, works: pd.DataFrame, *,
+    ids: Iterable[str] | None = None, n_bootstrap: int = 2000, seed: int = BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Test–retest agreement on identical inputs, with aggregate results only."""
+    report: dict[str, Any] = {
+        "disclaimer": (
+            "No source is ground truth. Same-day comparisons estimate short-term test–retest variation. "
+            "Longitudinal comparisons may also reflect changes in the model or backend, even with identical inputs."
+        ),
+        "bootstrap_resamples": n_bootstrap,
+        "bootstrap_seed": seed,
+        "replicate_pairs": [],
+        "consensus_pairs": [],
+        "signal_vs_noise": [],
+    }
+    id_filter = set(ids) if ids is not None else None
+    conditions: dict[str, dict[str, DrawRows]] = defaultdict(lambda: defaultdict(dict))
+    for row in ledger:
+        slot = _replicate_id(row)
+        if slot is not None and slot <= 0:
+            continue
+        labeller, condition = _labeller_condition(row)
+        draw = conditions[condition][labeller].setdefault(slot, {})
+        cid = str(row.get("composer_id", ""))
+        if id_filter is None or cid in id_filter:
+            draw[cid] = row
+    if not any(len(draws) > 1 for models in conditions.values() for draws in models.values()):
+        return report
+
+    by_cid, imslp_dom = composer_refs(composers, works)
+    wd_refs = {}
+    reference_ids = by_cid.index if id_filter is None else by_cid.index.intersection(id_filter)
+    for cid in reference_ids:
+        ref = wikidata_styles(by_cid.loc[cid])
+        if ref:
+            wd_refs[cid] = ref
+
+    for condition, models in sorted(conditions.items()):
+        replicate_pairs = [
+            {"labeller": labeller, "condition": condition, **_draw_labels(a, b),
+             **_replicate_pair(draws[a], draws[b], by_cid, wd_refs, imslp_dom, n_bootstrap=n_bootstrap, seed=seed)}
+            for labeller, draws in sorted(models.items())
+            for a, b in _draw_pairs(draws)
+        ]
+        report["replicate_pairs"].extend(replicate_pairs)
+        if replicate_pairs:
+            report["signal_vs_noise"].extend(_signal_vs_noise(condition, models, replicate_pairs))
+
+        sol, grok = (models.get(labeller, {}) for labeller in VIEWER_CONSENSUS)
+        for a, b in _draw_pairs(sol.keys() & grok.keys()):
+            report["consensus_pairs"].append({
+                "condition": condition, **_draw_labels(a, b),
+                **_consensus_replicate_pair(sol[a], grok[a], sol[b], grok[b], by_cid, wd_refs,
+                                            n_bootstrap=n_bootstrap, seed=seed),
+            })
+    return report
+
+
+def _replicate_markdown_table(
+    lines: list[str], title: str, headers: tuple[str, ...], rows: Iterable[tuple[Any, ...]],
+) -> None:
+    def line(cells: Iterable[Any]) -> str:
+        return "| " + " | ".join(str(cell).replace("|", r"\|").replace("\n", " ") for cell in cells) + " |"
+
+    lines.extend([f"### {title}", "", line(headers), line(["---"] * len(headers))])
+    lines.extend(line(row) for row in rows)
+    lines.append("")
+
+
+def render_replicates_markdown(report: dict[str, Any]) -> str:
+    lines = ["# LLM test–retest stability report", "", report["disclaimer"], ""]
+    pairs = report["replicate_pairs"]
+    if not pairs:
+        lines.extend(["No comparable replicate draws found.", ""])
+        return "\n".join(lines)
+
+    def labels(pair: dict[str, Any]) -> tuple[str, str, str]:
+        return pair["condition"], pair.get("labeller", "Sol + Grok consensus"), f"{pair['draw_a']} → {pair['draw_b']}"
+
+    def count_rate(n: int, rate: float | None) -> str:
+        return f"{n} ({fmt_pct(rate)})"
+
+    prefix = ("Condition", "Labeller or rule", "Draw pair (A → B)")
+    lines.extend([
+        "## Within-model stability", "",
+        "Each pair uses shared inputs with matching hashes. Start times are the earliest retained timestamps "
+        "in each draw within the requested IDs. The elapsed time is B minus A in days.", "",
+        "An abstention combines empty styles with an unknown period. Jaccard and labelled style rates use "
+        "pairs with at least one style tag. Standard MASI α requires tags from both draws. Period κ and α "
+        "require known periods in both draws. Lenient comparisons merge late Romantic into Romantic.", "",
+    ])
+    _replicate_markdown_table(lines, "Coverage, abstention and timing", prefix + (
+        "Shared n", "Hash mismatches", "Abstained A", "Abstained B", "Abstention flips", "Started A (UTC)",
+        "Started B (UTC)", "Elapsed days",
+    ), (
+        (*labels(p), p["n_shared"], p["n_excluded_hash_mismatch"], count_rate(p["abstain_n_a"], p["abstain_rate_a"]),
+         count_rate(p["abstain_n_b"], p["abstain_rate_b"]), count_rate(p["n_abstain_flips"], p["abstain_flip_rate"]),
+         p["started_a"] or "n/a", p["started_b"] or "n/a", fmt_num(p["span_days"]))
+        for p in pairs
+    ))
+    _replicate_markdown_table(lines, "Style stability", prefix + (
+        "Both empty", "Labelled n", "Mean Jaccard", "Exact (all)", "Exact (labelled)", "Any overlap (labelled)",
+        "Mean tags (A / B)", "MASI α (both tagged, n)", "MASI α (incl. empty)",
+    ), (
+        (*labels(p), p["n_both_abstain_styles"], p["n_styles_labelled"], fmt_num(p["mean_jaccard_styles"]),
+         fmt_pct(p["exact_style_set_match"]), fmt_pct(p["exact_style_set_match_labelled"]),
+         fmt_pct(p["any_overlap_rate_labelled"]), f"{fmt_num(p['mean_tags_a'])} / {fmt_num(p['mean_tags_b'])}",
+         f"{fmt_num(p['alpha_styles_masi'])} ({p['styles_units']})", fmt_num(p["alpha_styles_masi_incl_empty"]))
+        for p in pairs
+    ))
+    _replicate_markdown_table(lines, "Period and confidence stability", prefix + (
+        "Both periods known", "Exact period (known)", "Lenient period (known)", "Exact period (all)",
+        "Period κ", "Lenient κ", "Period α", "Exact confidence",
+    ), (
+        (*labels(p), p["n_period_known"], fmt_pct(p["exact_period_match"]), fmt_pct(p["lenient_period_match"]),
+         fmt_pct(p["exact_period_match_all"]), fmt_num(p["cohens_kappa_primary_period"]),
+         fmt_num(p["cohens_kappa_primary_period_lenient"]), fmt_num(p["alpha_period"]), fmt_pct(p["exact_confidence_match"]))
+        for p in pairs
+    ))
+    _replicate_markdown_table(lines, "Pre-LLM structural strata", prefix + (
+        "Stratum", "n", "Abstention flips", "Mean Jaccard", "Exact styles", "Period κ", "Lenient κ",
+    ), (
+        (*labels(p), s["stratum"], s["n"], fmt_pct(s["abstain_flip_rate"]), fmt_num(s["mean_jaccard_styles"]),
+         fmt_pct(s["exact_style_set_match"]), fmt_num(s["cohens_kappa_primary_period"]),
+         fmt_num(s["cohens_kappa_primary_period_lenient"]))
+        for p in pairs for s in p["strata"]
+    ))
+
+    consensus = report["consensus_pairs"]
+    lines.extend([
+        "## Viewer consensus stability", "",
+        "Each draw uses the intersection of Sol and Grok's tags and a known period only when both agree. "
+        "Style and period coverage measure the presence of those outputs among inputs shared across all four labellings.", "",
+    ])
+    if consensus:
+        _replicate_markdown_table(lines, "Consensus coverage and style stability", prefix + (
+            "Shared n", "Coverage A", "Coverage B", "Coverage flips", "Both empty", "Labelled n", "Mean Jaccard",
+            "Exact styles", "MASI α (both tagged, n)",
+        ), (
+            (*labels(p), p["n_shared"], fmt_pct(p["coverage_a"]), fmt_pct(p["coverage_b"]),
+             count_rate(p["n_coverage_flips"], p["coverage_flip_rate"]), p["n_both_abstain_styles"],
+             p["n_styles_labelled"], fmt_num(p["mean_jaccard_styles"]), fmt_pct(p["exact_style_set_match"]),
+             f"{fmt_num(p['alpha_styles_masi'])} ({p['styles_units']})")
+            for p in consensus
+        ))
+        _replicate_markdown_table(lines, "Consensus period stability", prefix + (
+            "Period coverage A", "Period coverage B", "Both periods known", "Exact period (known)", "Period κ", "Lenient κ",
+        ), (
+            (*labels(p), fmt_pct(p["period_coverage_a"]), fmt_pct(p["period_coverage_b"]), p["n_period_known"],
+             fmt_pct(p["exact_period_match"]), fmt_num(p["cohens_kappa_primary_period"]),
+             fmt_num(p["cohens_kappa_primary_period_lenient"]))
+            for p in consensus
+        ))
+    else:
+        lines.extend(["No draw pair contains both viewer labellers.", ""])
+
+    lines.extend([
+        "## External-reference stability", "",
+        "Wikidata scores use mapped style tags as a reference. IMSLP scores compare each known period with the "
+        "dominant mapped work period, allowing ties for accuracy and using singletons for κ.", "",
+    ])
+    _replicate_markdown_table(lines, "Wikidata style agreement", prefix + (
+        "Draw", "Vocabulary", "n", "Mean Jaccard", "Micro precision", "Micro recall", "Micro F1",
+    ), (
+        (*labels(p), p[f"draw_{side}"], vocab, wd["n"], fmt_num(wd["mean_jaccard"]), fmt_num(wd["micro_precision"]),
+         fmt_num(wd["micro_recall"]), fmt_num(wd["micro_f1"]))
+        for p in pairs + consensus for side in ("a", "b")
+        for vocab, field in (("Raw", "wikidata"), ("In vocab", "wikidata_in_vocab"))
+        for wd in (p[f"{field}_{side}"],)
+    ))
+    _replicate_markdown_table(lines, "IMSLP period agreement", prefix + (
+        "Draw", "n", "Ties", "Exact accuracy", "Lenient accuracy", "κ n", "Singleton κ", "Lenient singleton κ",
+        "Late Romantic share",
+    ), (
+        (*labels(p), p[f"draw_{side}"], im["n"], im["n_ties"], fmt_pct(im["accuracy"]), fmt_pct(im["accuracy_lenient"]),
+         im["kappa_n"], fmt_num(im["cohens_kappa_singletons"]), fmt_num(im["cohens_kappa_lenient_singletons"]),
+         fmt_pct(im["late_romantic_share"]))
+        for p in pairs for side in ("a", "b") for im in (p[f"imslp_{side}"],)
+    ))
+    lines.extend([
+        f"Paired bootstrap uses {report['bootstrap_resamples']} resamples with seed {report['bootstrap_seed']}. "
+        "IMSLP differences use inputs with known periods in both draws and a mapped reference period.", "",
+    ])
+    _replicate_markdown_table(lines, "Paired bootstrap differences", prefix + (
+        "Metric", "n", "Δ (B − A)", "95% CI",
+    ), (
+        (*labels(p), name, stat["n"], _fmt_signed(stat["diff"]),
+         f"[{_fmt_signed(stat['ci_low'])}, {_fmt_signed(stat['ci_high'])}]" if stat["ci_low"] is not None else "n/a")
+        for p in pairs + consensus
+        for name, field, variant in (
+            ("Wikidata micro F1 (raw)", "bootstrap_wikidata_f1_diff", "raw"),
+            ("Wikidata micro F1 (in vocab)", "bootstrap_wikidata_f1_diff", "in_vocab"),
+            ("IMSLP exact accuracy", "bootstrap_imslp_acc_diff", "exact"),
+            ("IMSLP lenient accuracy", "bootstrap_imslp_acc_diff", "lenient"),
+        )
+        if field in p
+        for stat in (p[field][variant],)
+    ))
+
+    lines.extend([
+        "## Within-model stability vs. cross-model agreement", "",
+        "Cross-model rows compare baseline draws on shared inputs. Compared cohorts can differ by row.", "",
+    ])
+    _replicate_markdown_table(lines, "Signal vs. noise", (
+        "Condition", "Comparison kind", "Labeller A", "Labeller B", "Draw pair (A → B)", "n",
+        "Mean Jaccard", "Exact styles", "Period κ", "Lenient κ", "MASI α",
+    ), (
+        (p["condition"], "Within model" if p["kind"] == "within_model" else "Cross model", p["model_a"], p["model_b"],
+         f"{p['draw_a']} → {p['draw_b']}", p["n"], fmt_num(p["mean_jaccard_styles"]), fmt_pct(p["exact_style_set_match"]),
+         fmt_num(p["cohens_kappa_primary_period"]), fmt_num(p["cohens_kappa_primary_period_lenient"]),
+         fmt_num(p["alpha_styles_masi"]))
+        for p in report["signal_vs_noise"]
+    ))
+    return "\n".join(lines)
+
+
 def run(args: argparse.Namespace) -> int:
     ledger = load_ledger(Path(args.ledger) if args.ledger else LEDGER_PATH)
     composers = pd.read_csv(dump_tsv_path("composers", args.dump), sep="\t", low_memory=False)
     works = pd.read_csv(dump_tsv_path("works", args.dump), sep="\t", low_memory=False)
-    if args.sensitivity:
+    if getattr(args, "replicates", False):
+        ids = _load_id_list(Path(args.ids)) if args.ids else None
+        report = build_replicates(ledger, composers, works, ids=ids, n_bootstrap=args.bootstrap, seed=args.seed)
+        md = render_replicates_markdown(report)
+    elif args.sensitivity:
         ids = _load_id_list(Path(args.ids)) if args.ids else None
         pilot_ids = _load_id_list(Path(args.pilot_ids)) if args.pilot_ids else None
         labellers = tuple(args.labellers.split(",")) if args.labellers else FOUR_WAY_LABELLERS
@@ -1383,11 +1892,12 @@ def main() -> None:
         action="store_true",
         help="4th-vendor / reasoning-tier sensitivity report on shared-input composers (aggregates only)",
     )
-    p.add_argument("--ids", default=None, help="Optional ID manifest restricting --sensitivity")
+    p.add_argument("--replicates", action="store_true", help="Test–retest stability report on shared inputs (aggregates only)")
+    p.add_argument("--ids", default=None, help="Optional ID manifest restricting --sensitivity or --replicates")
     p.add_argument("--pilot-ids", default=None, help="Optional pilot ID manifest for 6-config effort bridge")
     p.add_argument("--labellers", default=None, help="Comma-separated labeller keys for --sensitivity")
     p.add_argument("--focus-labeller", default="gemini-4-neon@xhigh", help="Focus labeller for bootstrap diffs")
-    p.add_argument("--bootstrap", type=int, default=2000, help="Bootstrap resamples for --sensitivity")
+    p.add_argument("--bootstrap", type=int, default=2000, help="Bootstrap resamples for --sensitivity or --replicates")
     p.add_argument("--seed", type=int, default=BOOTSTRAP_SEED, help="Random seed for bootstrap")
     raise SystemExit(run(p.parse_args()))
 

@@ -872,10 +872,12 @@ def broad_romantic_remap(composers: pd.DataFrame) -> dict[str, set[str]] | None:
 
 
 def ledger_labellers(dump_ids: set[str], path: Path | None = None) -> dict[str, dict[str, dict[str, Any]]]:
-    """Latest ledger decision per labeller ("model effort · condition · prompt") and composer, for the
-    labellers that cover at least half of the dump (pilot-only runs are left out)."""
+    """Latest primary ledger decision per labeller ("model effort · condition · prompt") and composer,
+    for the labellers that cover at least half of the dump (pilot-only and replicate runs are left out)."""
     out: dict[str, dict[str, dict[str, Any]]] = {}
     for row in sorted(load_ledger(LEDGER_PATH if path is None else path), key=lambda r: str(r.get("created_at", ""))):
+        if row.get("replicate") is not None:
+            continue
         model = " ".join(x for x in (row["model"], row.get("effort") or "") if x)
         out.setdefault(f"{model} · {row['condition']} · {row['prompt_version']}", {})[row["composer_id"]] = row
     return {name: labels for name, labels in sorted(out.items()) if len(dump_ids & set(labels)) >= len(dump_ids) / 2}
